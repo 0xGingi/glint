@@ -45,7 +45,7 @@ Permissions are requested when you first need them:
 - **Accessibility**: only for auto-scroll.
 - **Camera / Microphone**: only if you turn those on.
 
-The app is ad-hoc signed, so after rebuilding you may need to toggle Screen Recording off and on again for Glint.
+`build.sh` signs with your Developer ID or Apple Development certificate if you have one, so permissions survive rebuilds. Without one it falls back to an ad-hoc signature, and macOS will ask for permissions again after every rebuild.
 
 ## Run the server (Rust)
 

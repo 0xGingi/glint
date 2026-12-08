@@ -99,7 +99,7 @@ final class AreaPicker {
             for s in NSScreen.screens { shots.append((s, try await Capture.shoot(screen: s))) }
         } catch {
             active = nil
-            Toast.show("Glint needs Screen Recording permission.\nSystem Settings → Privacy & Security → Screen Recording", seconds: 4)
+            Toast.show("Couldn't capture the screen: \(error.localizedDescription)\nCheck System Settings → Privacy & Security → Screen & System Audio Recording", seconds: 5)
             return nil
         }
         return await withCheckedContinuation { c in

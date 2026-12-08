@@ -23,8 +23,28 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>NSCameraUsageDescription</key><string>Glint shows your webcam in screen recordings when you turn it on.</string>
 </dict></plist>
 EOF
-# Ad-hoc signature. macOS ties the Screen Recording permission to it, so after a rebuild you may need to re-enable Glint there.
-codesign --force --sign - "$app"
+# Sign with a real identity when there is one: macOS keys Screen Recording/Camera/etc. permissions to the
+# signature, and an ad-hoc signature changes on every build (so permissions "stop working" after a rebuild).
+# Override with SIGN_IDENTITY="..." ; falls back to ad-hoc (e.g. on CI).
+identity="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | grep -oE '"Developer ID Application: [^"]+"' | head -1 | tr -d '"')}"
+identity="${identity:-$(security find-identity -v -p codesigning 2>/dev/null | grep -oE '"Apple Development: [^"]+"' | head -1 | tr -d '"')}"
+if [ -n "$identity" ]; then
+  ents=$(mktemp)
+  cat > "$ents" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.device.camera</key><true/>
+  <key>com.apple.security.device.audio-input</key><true/>
+</dict></plist>
+EOF
+  codesign --force --options runtime --entitlements "$ents" --timestamp=none --sign "$identity" "$app"
+  rm -f "$ents"
+  echo "Signed with: $identity"
+else
+  codesign --force --sign - "$app"
+  echo "Ad-hoc signed (no signing identity found): macOS permissions reset on every rebuild"
+fi
 echo "Built $app"
 if [ "${1:-}" = --install ]; then
   rm -rf /Applications/Glint.app && cp -R "$app" /Applications/ && echo "Installed to /Applications/Glint.app"
