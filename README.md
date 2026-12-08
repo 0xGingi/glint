@@ -47,6 +47,16 @@ Permissions are requested when you first need them:
 
 `build.sh` signs with your Developer ID or Apple Development certificate if you have one, so permissions survive rebuilds. Without one it falls back to an ad-hoc signature, and macOS will ask for permissions again after every rebuild.
 
+CI signs and notarizes the app when these repo secrets are set (otherwise it ships ad-hoc signed and needs the `xattr` step above):
+
+| Secret | Value |
+|---|---|
+| `MACOS_CERT_P12` | `base64 -i cert.p12` of your exported Developer ID Application certificate + private key |
+| `MACOS_CERT_PASSWORD` | the password you set when exporting the .p12 |
+| `APPLE_ID` | your Apple ID email |
+| `APPLE_APP_PASSWORD` | an app-specific password from account.apple.com |
+| `APPLE_TEAM_ID` | your 10-character team ID |
+
 ## Run the server (Rust)
 
 A single static binary (~600 KB) built on `tiny_http`, its only dependency.

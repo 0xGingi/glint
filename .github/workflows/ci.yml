@@ -15,15 +15,47 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: write # attach Glint.zip to releases
+    env:
+      HAS_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
+      HAS_NOTARY: ${{ secrets.APPLE_ID != '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Self-test
         run: swift build && .build/debug/Glint --selftest
+      # Signing + notarization run when the secrets exist (not on fork PRs); otherwise the app is ad-hoc signed.
+      - name: Import signing certificate
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        if: env.HAS_CERT == 'true'
+        run: |
+          kc="$RUNNER_TEMP/signing.keychain-db"; kcpw="$(uuidgen)"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpw" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          echo "SIGN_TIMESTAMP=1" >> "$GITHUB_ENV"
       - name: Build Glint.app
         run: |
           case "$GITHUB_REF" in refs/tags/v*) export VERSION="${GITHUB_REF_NAME#v}" ;; esac
           ./build.sh
+          codesign -dv build/Glint.app 2>&1 | grep -E "Authority|Signature" || true
           ditto -c -k --keepParent build/Glint.app build/Glint.zip
+      - name: Notarize
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        if: env.HAS_CERT == 'true' && env.HAS_NOTARY == 'true'
+        run: |
+          xcrun notarytool submit build/Glint.zip --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --timeout 30m
+          xcrun stapler staple build/Glint.app
+          rm build/Glint.zip && ditto -c -k --keepParent build/Glint.app build/Glint.zip
+          spctl -a -vv build/Glint.app
       - uses: actions/upload-artifact@v4
         with:
           name: Glint

@@ -25,7 +25,7 @@ cat > "$app/Contents/Info.plist" <<EOF
 EOF
 # Sign with a real identity when there is one: macOS keys Screen Recording/Camera/etc. permissions to the
 # signature, and an ad-hoc signature changes on every build (so permissions "stop working" after a rebuild).
-# Override with SIGN_IDENTITY="..." ; falls back to ad-hoc (e.g. on CI).
+# Override with SIGN_IDENTITY="..." ; falls back to ad-hoc. SIGN_TIMESTAMP=1 adds the secure timestamp notarization needs.
 identity="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | grep -oE '"Developer ID Application: [^"]+"' | head -1 | tr -d '"')}"
 identity="${identity:-$(security find-identity -v -p codesigning 2>/dev/null | grep -oE '"Apple Development: [^"]+"' | head -1 | tr -d '"')}"
 if [ -n "$identity" ]; then
@@ -38,7 +38,7 @@ if [ -n "$identity" ]; then
   <key>com.apple.security.device.audio-input</key><true/>
 </dict></plist>
 EOF
-  codesign --force --options runtime --entitlements "$ents" --timestamp=none --sign "$identity" "$app"
+  codesign --force --options runtime --entitlements "$ents" $( [ -n "${SIGN_TIMESTAMP:-}" ] && echo --timestamp || echo --timestamp=none ) --sign "$identity" "$app"
   rm -f "$ents"
   echo "Signed with: $identity"
 else
