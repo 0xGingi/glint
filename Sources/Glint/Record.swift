@@ -6,35 +6,25 @@ import UniformTypeIdentifiers
 
 // MARK: - Screen recording (video or GIF)
 
+/// Captures a region with ScreenCaptureKit. Pause/resume work by recording separate segments on one
+/// running stream, which are joined when you stop.
 @MainActor
 final class Recorder: NSObject, SCRecordingOutputDelegate {
     var stream: SCStream?
-    var url: URL?
-    var gif = false
-    var border: NSWindow?
-    var camera: CameraBubble?
+    var output: SCRecordingOutput?
+    var segments: [URL] = []
     var clicks: ClickOverlay?
-    var done: CheckedContinuation<Void, Never>?
-    var isRecording: Bool { stream != nil }
+    var finished: CheckedContinuation<Void, Never>?
 
-    func start(screen: NSScreen, rect: CGRect, gif: Bool) async throws {
-        // Glint's own windows are excluded from capture, except these two, which belong in the video.
-        var included: [NSWindow] = []
-        if Prefs.d.bool(forKey: "webcam") {
-            if await AVCaptureDevice.requestAccess(for: .video), let cam = CameraBubble(screen: screen, rect: rect) {
-                camera = cam
-                included.append(cam.window)
-            } else {
-                Toast.show("No camera access. Check System Settings → Privacy & Security → Camera", seconds: 3)
-            }
-        }
+    func start(screen: NSScreen, rect: CGRect, gif: Bool, camera: CameraBubble?) async throws {
+        // Glint's own windows are excluded from capture, except these, which belong in the video.
+        var included: [NSWindow] = camera.map { [$0.window] } ?? []
         if Prefs.d.bool(forKey: "clicks") {
             let c = ClickOverlay(screen: screen, rect: rect)
             clicks = c
             included.append(c.window)
+            try await Task.sleep(for: .milliseconds(250)) // let the window server list it
         }
-        if !included.isEmpty { try await Task.sleep(for: .milliseconds(300)) } // let the window server list them
-
         let cfg = SCStreamConfiguration()
         let s = screen.backingScaleFactor
         cfg.sourceRect = rect
@@ -44,61 +34,111 @@ final class Recorder: NSObject, SCRecordingOutputDelegate {
         cfg.showsCursor = Prefs.d.bool(forKey: "cursor")
         cfg.capturesAudio = !gif && Prefs.d.bool(forKey: "sysAudio")
         cfg.captureMicrophone = !gif && Prefs.d.bool(forKey: "mic")
+        do {
+            let ids = included.map { CGWindowID($0.windowNumber) }
+            let stream = SCStream(filter: try Capture.filter(screen, await Capture.content(), including: ids), configuration: cfg, delegate: nil)
+            self.stream = stream
+            try beginSegment()
+            try await stream.startCapture()
+        } catch {
+            await discard()
+            throw error
+        }
+    }
 
-        let url = gif ? FileManager.default.temporaryDirectory.appendingPathComponent("glint-\(UUID().uuidString).mp4") : Store.newURL("mp4")
+    func beginSegment() throws {
+        guard let stream else { return }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("glint-\(UUID().uuidString).mp4")
         let rc = SCRecordingOutputConfiguration()
         rc.outputURL = url
         rc.outputFileType = .mp4
         rc.videoCodecType = .h264
-        let ids = included.map { CGWindowID($0.windowNumber) }
-        do {
-            let stream = SCStream(filter: try Capture.filter(screen, await Capture.content(), including: ids), configuration: cfg, delegate: nil)
-            try stream.addRecordingOutput(SCRecordingOutput(configuration: rc, delegate: self))
-            try await stream.startCapture()
-            self.stream = stream
-        } catch {
-            cleanup()
-            throw error
-        }
-        self.url = url
-        self.gif = gif
-        border = Border.show(screen: screen, rect: rect)
+        let out = SCRecordingOutput(configuration: rc, delegate: self)
+        try stream.addRecordingOutput(out)
+        output = out
+        segments.append(url)
     }
 
-    func stop() async -> URL? {
-        guard let stream else { return nil }
-        self.stream = nil
-        cleanup()
+    func endSegment() async {
+        guard let stream, let out = output else { return }
+        output = nil
         await withCheckedContinuation { c in
-            done = c
-            Task { try? await stream.stopCapture() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.resume() } // safety net if the delegate never fires
+            finished = c
+            do { try stream.removeRecordingOutput(out) } catch { segmentFinished() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.segmentFinished() } // safety net if the delegate never fires
         }
-        return url
     }
 
-    func cleanup() {
-        border?.orderOut(nil)
-        camera?.close()
+    func pause() async { await endSegment() }
+    func resume() throws { try beginSegment() }
+
+    func restart() async throws {
+        await endSegment()
+        deleteSegments()
+        try beginSegment()
+    }
+
+    /// Ends the recording and returns one video file (in the temp folder), or nil if nothing was recorded.
+    func stop() async -> URL? {
+        await endSegment()
+        try? await stream?.stopCapture()
+        stream = nil
         clicks?.close()
-        border = nil
-        camera = nil
         clicks = nil
+        let parts = segments.filter { ((try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0 }
+        segments = []
+        guard parts.count > 1 else { return parts.first }
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("glint-\(UUID().uuidString).mp4")
+        do {
+            try await Self.join(parts, to: out)
+            parts.forEach { try? FileManager.default.removeItem(at: $0) }
+            return out
+        } catch {
+            Toast.show("Couldn't join paused segments: \(error.localizedDescription)", seconds: 3)
+            return parts.first
+        }
     }
 
-    func resume() {
-        done?.resume()
-        done = nil
+    func discard() async {
+        await endSegment()
+        try? await stream?.stopCapture()
+        stream = nil
+        clicks?.close()
+        clicks = nil
+        deleteSegments()
+    }
+
+    func deleteSegments() {
+        segments.forEach { try? FileManager.default.removeItem(at: $0) }
+        segments = []
+    }
+
+    static func join(_ parts: [URL], to out: URL) async throws {
+        let comp = AVMutableComposition()
+        var at = CMTime.zero
+        for url in parts {
+            let asset = AVURLAsset(url: url)
+            let duration = try await asset.load(.duration)
+            try await comp.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: asset, at: at)
+            at = at + duration
+        }
+        guard let ex = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else { throw GlintError("Export unavailable") }
+        try await ex.export(to: out, as: .mp4)
+    }
+
+    func segmentFinished() {
+        finished?.resume()
+        finished = nil
     }
 
     nonisolated func recordingOutputDidFinishRecording(_ output: SCRecordingOutput) {
-        Task { @MainActor in self.resume() }
+        Task { @MainActor in self.segmentFinished() }
     }
 
     nonisolated func recordingOutput(_ output: SCRecordingOutput, didFailWithError error: Error) {
         Task { @MainActor in
             Toast.show("Recording failed: \(error.localizedDescription)", seconds: 3)
-            self.resume()
+            self.segmentFinished()
         }
     }
 }
@@ -121,7 +161,7 @@ final class CameraBubble {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
-        window.level = .floating
+        window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1) // above the area overlay
         window.isMovableByWindowBackground = true
         window.collectionBehavior = [.canJoinAllSpaces, .stationary]
         let view = NSView(frame: CGRect(x: 0, y: 0, width: d, height: d))
@@ -142,6 +182,12 @@ final class CameraBubble {
         window.orderFrontRegardless()
         let s = session
         DispatchQueue.global(qos: .userInitiated).async { s.startRunning() }
+    }
+
+    /// Bottom-right corner, inside the area.
+    func place(screen: NSScreen, rect: CGRect) {
+        let d = window.frame.width, f = screen.frame
+        window.setFrameOrigin(NSPoint(x: f.minX + rect.maxX - d - 20, y: f.maxY - rect.maxY + 20))
     }
 
     func close() {
@@ -211,7 +257,7 @@ final class ClickOverlay {
 // MARK: - GIF
 
 enum GIF {
-    static func make(from url: URL, to out: URL? = nil) async throws -> URL {
+    static func make(from url: URL, to out: URL? = nil, progress: @MainActor (Double) -> Void = { _ in }) async throws -> URL {
         let fps = Double(max(Prefs.d.integer(forKey: "gifFps"), 1))
         let maxWidth = Prefs.d.integer(forKey: "gifWidth")
         let asset = AVURLAsset(url: url)
@@ -231,6 +277,7 @@ enum GIF {
         for i in 0 ..< count {
             let img = try await gen.image(at: CMTime(seconds: Double(i) / fps, preferredTimescale: 600)).image
             CGImageDestinationAddImage(dest, img, frame)
+            await progress(Double(i + 1) / Double(count))
         }
         guard CGImageDestinationFinalize(dest) else { throw GlintError("Can't write GIF") }
         return out

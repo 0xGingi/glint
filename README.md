@@ -14,8 +14,8 @@ An open-source macOS screenshot and screen-recording app, with your own server f
 | Capture window `⌥⇧5` | Captures one window on its own, even if it's covered. Can add a background and padding automatically. |
 | Scrolling capture `⌥⇧7` | Scroll yourself, or press **Auto-scroll** and Glint scrolls to the bottom and stops. Handles scrolling back up and sticky headers/footers. |
 | Capture text (OCR) `⌥⇧2` | On-device text recognition; the text goes to your clipboard. |
-| Record screen `⌥⇧6` | MP4 at 30/60 fps, with optional cursor, click highlights, webcam bubble, mic and system audio. Press again to stop. |
-| **Record GIF** `⌥⇧8` | Also in the menu bar dropdown. Records a region and saves a looping GIF (frame rate and max width in Settings → Recording). |
+| Record screen `⌥⇧6` | Pick an area on the live screen (or click a window / the desktop), adjust it with handles, set options in the bar (Video/GIF, cursor, clicks, webcam, mic, system audio), then Record (↩) with a 3-2-1 countdown. While recording: outside is dimmed but clickable, floating bar with timer, Pause, Restart, Discard, Stop. Click the menu bar icon to stop. |
+| **Record GIF** `⌥⇧8` | Same flow in GIF mode (also in the menu bar dropdown), with a progress bar while the GIF is made. Frame rate and max width in Settings → Recording. |
 
 **After capture**: Quick Access thumbnail (Copy, Save As, Annotate, Upload, Pin, Show in Finder, drag into any app; Trim and Convert to GIF for videos), pin to screen, recent captures, hide desktop icons.
 

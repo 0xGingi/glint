@@ -16,18 +16,16 @@ enum Main {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
-    let recorder = Recorder()
+    let menu = NSMenu()
     var scroller: ScrollCapture?
     var lastArea: (screen: NSScreen, rect: CGRect)?
     var windows: [String: NSWindow] = [:]
-    var timer: Timer?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         Prefs.registerDefaults()
         try? FileManager.default.createDirectory(at: Prefs.folder, withIntermediateDirectories: true)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         setIcon("camera.aperture")
-        let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
         HotKeys.install { [unowned self] in run($0) }
@@ -67,7 +65,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = self
             menu.addItem(item)
         }
-        if recorder.isRecording { add(recorder.gif ? .recordGIF : .record, title: "Stop Recording"); menu.addItem(.separator()) }
         if scroller != nil { add(.scrolling, title: "Finish Scrolling Capture"); menu.addItem(.separator()) }
         add(.area)
         add(.previous)
@@ -77,10 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Self-Timer (5s)", #selector(selfTimer))
         menu.addItem(.separator())
         add(.ocr)
-        if !recorder.isRecording {
-            add(.record)
-            add(.recordGIF)
-        }
+        add(.record)
+        add(.recordGIF)
         menu.addItem(.separator())
 
         let recent = NSMenu()
@@ -166,37 +161,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// The hotkey/menu item starts a session; pressed again it records (while adjusting) or stops.
     func record(gif: Bool) {
-        Task {
-            if recorder.isRecording {
-                timer?.invalidate()
-                statusItem.button?.title = ""
-                setIcon("camera.aperture")
-                let wasGIF = recorder.gif
-                guard let url = await recorder.stop() else { return }
-                guard wasGIF else { return afterCapture(url) }
-                Toast.show("Making GIF…")
-                do {
-                    let out = try await GIF.make(from: url, to: Store.newURL("gif"))
-                    try? FileManager.default.removeItem(at: url)
-                    afterCapture(out)
-                } catch {
-                    Toast.show("GIF failed: \(error.localizedDescription)", seconds: 3)
-                }
-                return
+        if let s = RecordSession.current {
+            switch s.phase {
+            case .recording, .paused: s.stop()
+            case .adjusting: s.gif = gif; s.start()
+            default: break
             }
-            guard let sel = await AreaPicker.pick(allowWindow: false, hint: gif ? "Select an area to record as GIF" : "Select an area to record") else { return }
-            await guarded {
-                try await recorder.start(screen: sel.screen, rect: sel.rect, gif: gif)
-                setIcon(gif ? "record.circle" : "stop.circle.fill")
-                let started = Date()
-                timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-                    let s = Int(Date().timeIntervalSince(started))
-                    MainActor.assumeIsolated { self.statusItem.button?.title = String(format: " %d:%02d", s / 60, s % 60) }
-                }
-            }
+            return
+        }
+        guard AreaPicker.active == nil, scroller == nil else { return }
+        RecordSession.current = RecordSession(gif: gif, onFinish: { [unowned self] in afterCapture($0) }, onState: { [unowned self] in updateStatus() })
+    }
+
+    /// While recording, the menu bar icon becomes a stop button showing the elapsed time.
+    func updateStatus() {
+        let button = statusItem.button
+        if let s = RecordSession.current, s.isRecording {
+            statusItem.menu = nil
+            button?.target = self
+            button?.action = #selector(stopRecording)
+            setIcon(s.phase == .paused ? "pause.circle.fill" : "stop.circle.fill")
+            button?.contentTintColor = .systemRed
+            button?.title = " " + s.timeString
+        } else if statusItem.menu == nil {
+            statusItem.menu = menu
+            button?.action = nil
+            button?.contentTintColor = nil
+            button?.title = ""
+            setIcon("camera.aperture")
         }
     }
+
+    @objc func stopRecording() { RecordSession.current?.stop() }
 
     func scrolling() {
         if let s = scroller {
@@ -275,7 +273,7 @@ enum Prefs {
             "overlay": true, "copy": false, "autoUpload": false, "sound": true,
             "windowBackground": false, "windowBackgroundStyle": 0,
             "fps": 30, "cursor": true, "mic": false, "sysAudio": false, "webcam": false, "clicks": false,
-            "gifFps": 15, "gifWidth": 960,
+            "gifFps": 15, "gifWidth": 960, "countdown": 3,
         ])
     }
 }
@@ -358,10 +356,15 @@ struct RecordingSettings: View {
     @AppStorage("webcam") var webcam = false
     @AppStorage("gifFps") var gifFps = 15
     @AppStorage("gifWidth") var gifWidth = 960
+    @AppStorage("countdown") var countdown = 3
 
     var body: some View {
         Form {
             Section("Video") {
+                Picker("Countdown", selection: $countdown) {
+                    Text("Off").tag(0)
+                    ForEach([3, 5, 10], id: \.self) { Text("\($0) seconds").tag($0) }
+                }
                 Picker("Frame rate", selection: $fps) { Text("30 fps").tag(30); Text("60 fps").tag(60) }
                 Toggle("Show cursor", isOn: $cursor)
                 Toggle("Highlight clicks", isOn: $clicks)
@@ -500,3 +503,4 @@ enum Toast {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { panel.orderOut(nil) }
     }
 }
+
