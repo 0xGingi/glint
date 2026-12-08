@@ -27,11 +27,7 @@ An open-source macOS screenshot and screen-recording app, with your own server f
 
 Requires macOS 15+.
 
-**Download:** grab `Glint.zip` from [Releases](https://github.com/0xGingi/glint/releases), unzip it, and move Glint.app to /Applications. The build isn't notarized, so clear the quarantine flag once before opening it:
-
-```sh
-xattr -cr /Applications/Glint.app
-```
+**Download:** grab `Glint.zip` from [Releases](https://github.com/0xGingi/glint/releases), unzip it, and move Glint.app to /Applications. Releases are signed with a Developer ID and notarized by Apple, so it opens normally.
 
 **Or build from source** (needs Xcode or the Command Line Tools):
 
@@ -47,7 +43,7 @@ Permissions are requested when you first need them:
 
 `build.sh` signs with your Developer ID or Apple Development certificate if you have one, so permissions survive rebuilds. Without one it falls back to an ad-hoc signature, and macOS will ask for permissions again after every rebuild.
 
-CI signs and notarizes the app when these repo secrets are set (otherwise it ships ad-hoc signed and needs the `xattr` step above):
+CI signs and notarizes the app when these repo secrets are set (otherwise it ships ad-hoc signed, and users must run `xattr -cr /Applications/Glint.app` before opening it):
 
 | Secret | Value |
 |---|---|
