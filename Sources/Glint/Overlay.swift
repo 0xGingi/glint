@@ -19,7 +19,8 @@ enum QuickOverlay {
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = NSHostingView(rootView: QuickView(url: url, close: { [weak panel] in if let panel { close(panel) } }))
-        if let s = NSScreen.main?.visibleFrame { panel.setFrameOrigin(NSPoint(x: s.minX - size.width, y: s.minY + 16)) }
+        if let s = visibleFrame { panel.setFrameOrigin(NSPoint(x: s.minX - 24, y: s.minY + 16)) } // slides in from here
+        panel.alphaValue = 0
         panels.append(panel)
         panel.orderFrontRegardless()
         layout()
@@ -31,10 +32,21 @@ enum QuickOverlay {
         layout()
     }
 
+    /// The screen you just captured on (where the mouse is), not whichever has key focus.
+    static var visibleFrame: CGRect? {
+        (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)?.visibleFrame
+    }
+
+    // Note: window.animator().setFrameOrigin is a silent no-op; setFrame(_:display:) is what animates.
     static func layout() {
-        guard let s = NSScreen.main?.visibleFrame else { return }
-        for (i, p) in panels.reversed().enumerated() {
-            p.animator().setFrameOrigin(NSPoint(x: s.minX + 16, y: s.minY + 16 + CGFloat(i) * (size.height + 14)))
+        guard let s = visibleFrame else { return }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            for (i, p) in panels.reversed().enumerated() {
+                let origin = CGPoint(x: s.minX + 16, y: s.minY + 16 + CGFloat(i) * (size.height + 14))
+                p.animator().setFrame(CGRect(origin: origin, size: size), display: true)
+                p.animator().alphaValue = 1
+            }
         }
     }
 }
