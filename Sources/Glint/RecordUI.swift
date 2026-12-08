@@ -428,36 +428,23 @@ final class RegionView: NSView {
         switch s.phase {
         case .selecting:
             let hole = dragRect ?? hover
-            dim(0.25, hole)
+            SelectionStyle.dim(bounds, hole: hole, alpha: 0.3)
             if let hole {
-                if dragRect == nil {
-                    NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
-                    NSBezierPath(rect: hole).fill()
-                }
-                outline(hole, .white, 1)
-                if dragRect != nil { sizeLabel(hole) }
+                SelectionStyle.outline(hole)
+                if dragRect != nil { SelectionStyle.sizeLabel(hole) }
             }
-            pill(s.gif ? "Record GIF — drag an area, or click a window / the desktop · Esc to cancel"
-                : "Record — drag an area, or click a window / the desktop · Esc to cancel",
-                 at: CGPoint(x: bounds.midX, y: 48))
+            if dragRect == nil {
+                SelectionStyle.hint(s.gif ? "Record GIF · Drag to select an area · Click a window or the desktop · Esc to cancel"
+                    : "Record · Drag to select an area · Click a window or the desktop · Esc to cancel", in: bounds)
+            }
         case .adjusting:
-            dim(0.5, s.rect)
-            outline(s.rect, .white, 1)
-            sizeLabel(s.rect)
-            for (_, _, h) in handles {
-                let r = CGRect(x: h.x - 5, y: h.y - 5, width: 10, height: 10)
-                NSGraphicsContext.saveGraphicsState()
-                let shadow = NSShadow()
-                shadow.shadowColor = .black.withAlphaComponent(0.4)
-                shadow.shadowBlurRadius = 3
-                shadow.set()
-                NSColor.white.setFill()
-                NSBezierPath(ovalIn: r).fill()
-                NSGraphicsContext.restoreGraphicsState()
-            }
+            SelectionStyle.dim(bounds, hole: s.rect, alpha: 0.5)
+            SelectionStyle.outline(s.rect)
+            SelectionStyle.sizeLabel(s.rect)
+            handles.forEach { SelectionStyle.handle(at: $0.2) }
         case let .countdown(n):
-            dim(0.5, s.rect)
-            outline(s.rect, .white, 1)
+            SelectionStyle.dim(bounds, hole: s.rect, alpha: 0.5)
+            SelectionStyle.outline(s.rect)
             let d: CGFloat = 132
             let c = CGRect(x: s.rect.midX - d / 2, y: s.rect.midY - d / 2, width: d, height: d)
             NSColor.black.withAlphaComponent(0.6).setFill()
@@ -467,42 +454,11 @@ final class RegionView: NSView {
             ])
             t.draw(at: CGPoint(x: c.midX - t.size().width / 2, y: c.midY - t.size().height / 2))
         case .recording, .paused:
-            dim(0.4, s.rect)
-            outline(s.rect.insetBy(dx: -1.5, dy: -1.5), s.phase == .paused ? .systemYellow : .systemRed, 2)
+            SelectionStyle.dim(bounds, hole: s.rect, alpha: 0.4)
+            SelectionStyle.outline(s.rect.insetBy(dx: -1.5, dy: -1.5), s.phase == .paused ? .systemYellow : .systemRed, width: 2)
         case .finishing:
             break
         }
-    }
-
-    func dim(_ alpha: CGFloat, _ hole: CGRect?) {
-        let p = NSBezierPath(rect: bounds)
-        if let hole { p.append(NSBezierPath(rect: hole)); p.windingRule = .evenOdd }
-        NSColor.black.withAlphaComponent(alpha).setFill()
-        p.fill()
-    }
-
-    func outline(_ r: CGRect, _ color: NSColor, _ width: CGFloat) {
-        color.setStroke()
-        let p = NSBezierPath(rect: r.insetBy(dx: -width / 2, dy: -width / 2))
-        p.lineWidth = width
-        p.stroke()
-    }
-
-    func sizeLabel(_ r: CGRect) {
-        let y = r.minY > 34 ? r.minY - 30 : r.minY + 8
-        pill("\(Int(r.width)) × \(Int(r.height))", at: CGPoint(x: r.minX, y: y), centered: false)
-    }
-
-    func pill(_ text: String, at p: CGPoint, centered: Bool = true) {
-        let s = NSAttributedString(string: text, attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.white,
-        ])
-        let size = s.size()
-        var r = CGRect(x: p.x, y: p.y, width: size.width + 18, height: size.height + 9)
-        if centered { r.origin.x -= r.width / 2 }
-        NSColor.black.withAlphaComponent(0.72).setFill()
-        NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2).fill()
-        s.draw(at: CGPoint(x: r.minX + 9, y: r.minY + 4.5))
     }
 }
 
@@ -517,6 +473,7 @@ struct RecordBar: View {
     @AppStorage("cursor") var cursor = true
     @AppStorage("clicks") var clicks = false
     @AppStorage("mic") var mic = false
+    @AppStorage("micID") var micID = ""
     @AppStorage("sysAudio") var sysAudio = false
     @AppStorage("webcam") var webcam = false
 
@@ -529,45 +486,66 @@ struct RecordBar: View {
             default: EmptyView()
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.12)))
-        .environment(\.colorScheme, .dark)
-        .fixedSize()
+        .glass()
     }
 
     var options: some View {
         HStack(spacing: 8) {
-            icon("xmark", "Cancel (Esc)") { s.cancel() }
-            sep
+            Glass.icon("xmark", "Cancel (Esc)") { s.cancel() }
+            Glass.separator
             HStack(spacing: 2) {
                 segment("Video", "video.fill", selected: !s.gif) { s.gif = false }
                 segment("GIF", "photo.stack.fill", selected: s.gif) { s.gif = true }
             }
             .padding(2)
             .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            sep
-            toggle($cursor, on: "cursorarrow", off: "cursorarrow.slash", "Show cursor")
-            toggle($clicks, on: "cursorarrow.click.2", off: "cursorarrow.click.2", "Highlight clicks")
-            toggle($webcam, on: "web.camera.fill", off: "web.camera", "Webcam")
+            Glass.separator
+            Glass.toggle($cursor, on: "cursorarrow", off: "cursorarrow.slash", "Show cursor")
+            Glass.toggle($clicks, on: "cursorarrow.click.2", off: "cursorarrow.click.2", "Highlight clicks")
+            Glass.toggle($webcam, on: "web.camera.fill", off: "web.camera", "Webcam")
                 .onChange(of: webcam) { s.updateCamera() }
             if !s.gif {
-                toggle($mic, on: "mic.fill", off: "mic.slash", "Microphone")
-                toggle($sysAudio, on: "speaker.wave.2.fill", off: "speaker.slash", "System audio")
+                Glass.separator
+                micButton
+                Glass.toggle($sysAudio, on: "speaker.wave.2.fill", off: "speaker.slash", "Computer audio")
             }
-            sep
-            Button { s.start() } label: {
-                HStack(spacing: 6) {
-                    Circle().fill(.red).frame(width: 10, height: 10)
-                    Text("Record").fontWeight(.semibold)
-                    Text("↩").foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 12).frame(height: 30)
-                .background(.white.opacity(0.14), in: Capsule())
-            }
-            .buttonStyle(.plain)
+            Glass.separator
+            Glass.pill("Record", symbol: "record.circle.fill", trailing: "↩") { s.start() }
         }
+        .onChange(of: s.gif) { DispatchQueue.main.async { s.layoutBar() } }
+        .onChange(of: mic) { DispatchQueue.main.async { s.layoutBar() } }
+    }
+
+    /// Microphone on/off + device choice in one control.
+    var micButton: some View {
+        Button { showMicMenu() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: mic ? "mic.fill" : "mic.slash")
+                if mic { Text(Microphones.name(micID)).lineLimit(1).frame(maxWidth: 120) }
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).opacity(0.6)
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(mic ? Color.white : Color.white.opacity(0.4))
+            .padding(.horizontal, 8).frame(height: 30)
+            .background(mic ? Color.white.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+            .fixedSize()
+        }
+        .buttonStyle(GlassPress())
+        .help("Microphone")
+    }
+
+    func showMicMenu() {
+        let menu = NSMenu()
+        menu.addItem(ClosureItem("No Microphone", on: !mic) { mic = false })
+        menu.addItem(.separator())
+        for d in Microphones.all {
+            menu.addItem(ClosureItem(d.localizedName, on: mic && Microphones.resolved(micID) == d.uniqueID) {
+                micID = d.uniqueID
+                mic = true
+            })
+        }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 
     var controls: some View {
@@ -580,20 +558,13 @@ struct RecordBar: View {
                 .frame(minWidth: 36, alignment: .leading)
             if s.phase == .paused { badge("PAUSED", .yellow) }
             if s.gif { badge("GIF", .white) }
-            sep
-            icon(s.phase == .paused ? "play.fill" : "pause.fill", s.phase == .paused ? "Resume" : "Pause") { s.togglePause() }
-            icon("arrow.counterclockwise", "Restart") { s.restart() }
-            icon("trash", "Discard") { s.discard() }
-            Button { s.stop() } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "stop.fill")
-                    Text("Stop").fontWeight(.semibold)
-                }
-                .padding(.horizontal, 12).frame(height: 30)
-                .background(Color.red.opacity(0.85), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("Stop (or click the menu bar icon)")
+            if !s.gif, mic { Image(systemName: "mic.fill").font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)).help(Microphones.name(micID)) }
+            Glass.separator
+            Glass.icon(s.phase == .paused ? "play.fill" : "pause.fill", s.phase == .paused ? "Resume" : "Pause") { s.togglePause() }
+            Glass.icon("arrow.counterclockwise", "Restart") { s.restart() }
+            Glass.icon("trash", "Discard") { s.discard() }
+            Glass.pill("Stop", symbol: "stop.fill", tint: Color.red.opacity(0.85)) { s.stop() }
+                .help("Stop (or click the menu bar icon)")
         }
     }
 
@@ -623,8 +594,6 @@ struct RecordBar: View {
             .fixedSize()
     }
 
-    var sep: some View { Rectangle().fill(.white.opacity(0.15)).frame(width: 1, height: 20) }
-
     func segment(_ title: String, _ symbol: String, selected: Bool, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: symbol)
@@ -635,24 +604,37 @@ struct RecordBar: View {
                 .background(selected ? Color.white.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GlassPress())
+    }
+}
+
+enum Microphones {
+    static var all: [AVCaptureDevice] {
+        AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified).devices
     }
 
-    func icon(_ symbol: String, _ help: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 13, weight: .semibold)).frame(width: 30, height: 30).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).help(help)
+    /// The chosen mic if it's still connected, else the system default.
+    static func resolved(_ id: String) -> String? {
+        all.first { $0.uniqueID == id }?.uniqueID ?? AVCaptureDevice.default(for: .audio)?.uniqueID
     }
 
-    func toggle(_ value: Binding<Bool>, on: String, off: String, _ help: String) -> some View {
-        Button { value.wrappedValue.toggle() } label: {
-            Image(systemName: value.wrappedValue ? on : off)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(value.wrappedValue ? Color.white : Color.white.opacity(0.4))
-                .frame(width: 30, height: 30)
-                .background(value.wrappedValue ? Color.white.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 7))
-        }
-        .buttonStyle(.plain).help("\(help): \(value.wrappedValue ? "on" : "off")")
+    static func name(_ id: String) -> String {
+        all.first { $0.uniqueID == resolved(id) }?.localizedName ?? "Microphone"
     }
+}
+
+/// NSMenuItem that runs a closure.
+final class ClosureItem: NSMenuItem {
+    let fn: () -> Void
+
+    init(_ title: String, on: Bool = false, _ fn: @escaping () -> Void) {
+        self.fn = fn
+        super.init(title: title, action: #selector(run), keyEquivalent: "")
+        target = self
+        state = on ? .on : .off
+    }
+
+    required init(coder: NSCoder) { fatalError() }
+
+    @objc func run() { fn() }
 }

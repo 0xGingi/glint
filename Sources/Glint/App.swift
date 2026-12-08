@@ -53,14 +53,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        func add(_ title: String, _ sel: Selector, to m: NSMenu = menu) {
+        func add(_ title: String, _ sel: Selector, to m: NSMenu = menu, icon: String? = nil) {
             let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            if let icon { item.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil) }
             item.target = self
             m.addItem(item)
         }
         func add(_ a: Action, title: String? = nil) {
             let item = NSMenuItem(title: title ?? a.title, action: #selector(menuAction(_:)), keyEquivalent: a.shortcut?.char ?? "")
             item.keyEquivalentModifierMask = a.shortcut?.menuFlags ?? []
+            item.image = NSImage(systemSymbolName: a.icon, accessibilityDescription: nil)
             item.representedObject = a.rawValue
             item.target = self
             menu.addItem(item)
@@ -71,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(.fullscreen)
         add(.window)
         add(.scrolling)
-        add("Self-Timer (5s)", #selector(selfTimer))
+        add("Self-Timer (5s)", #selector(selfTimer), icon: "timer")
         menu.addItem(.separator())
         add(.ocr)
         add(.record)
@@ -86,18 +88,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             recent.addItem(item)
         }
         let recentItem = NSMenuItem(title: "Recent Captures", action: nil, keyEquivalent: "")
+        recentItem.image = NSImage(systemSymbolName: "photo.on.rectangle", accessibilityDescription: nil)
         recentItem.submenu = recent
         recentItem.isEnabled = !recent.items.isEmpty
         menu.addItem(recentItem)
-        add("Upload History…", #selector(history))
-        add("Annotate Image…", #selector(openImage))
-        add("Open Captures Folder", #selector(openFolder))
-        add("Hide Desktop Icons", #selector(toggleDesktop))
+        add("Upload History…", #selector(history), icon: "clock.arrow.circlepath")
+        add("Annotate Image…", #selector(openImage), icon: "pencil.tip.crop.circle")
+        add("Open Captures Folder", #selector(openFolder), icon: "folder")
+        add("Hide Desktop Icons", #selector(toggleDesktop), icon: "eye.slash")
         menu.items.last?.state = Desktop.iconsHidden ? .on : .off
         menu.addItem(.separator())
-        add("Settings…", #selector(settings))
+        add("Settings…", #selector(settings), icon: "gearshape")
         menu.items.last?.keyEquivalent = ","
-        add("Quit Glint", #selector(quit))
+        add("Quit Glint", #selector(quit), icon: "power")
         menu.items.last?.keyEquivalent = "q"
     }
 
@@ -133,7 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func window() {
         Task {
-            guard let sel = await AreaPicker.pick(allowWindow: true, startInWindowMode: true), let wid = sel.windowID else { return }
+            guard let sel = await AreaPicker.pick(allowWindow: true, hint: "Click a window to capture it · Esc to cancel"), let wid = sel.windowID else { return }
             await shootWindow(wid)
         }
     }
@@ -153,7 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func ocr() {
         Task {
-            guard let sel = await AreaPicker.pick(allowWindow: false), let img = sel.crop() else { return }
+            guard let sel = await AreaPicker.pick(allowWindow: false, hint: "Select text to copy · Click a window to read all of it · Esc to cancel"), let img = sel.crop() else { return }
             let text = (try? await OCR.text(img)) ?? ""
             if text.isEmpty { return Toast.show("No text found") }
             Clip.copy(text: text)
@@ -203,7 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         Task {
-            guard let sel = await AreaPicker.pick(allowWindow: false, hint: "Select the area to scroll") else { return }
+            guard let sel = await AreaPicker.pick(allowWindow: false, hint: "Select the area to scroll · Esc to cancel") else { return }
             scroller = ScrollCapture(screen: sel.screen, rect: sel.rect, onDone: { self.scrolling() })
         }
     }
@@ -288,7 +291,7 @@ struct SettingsView: View {
                     ForEach(Action.allCases) { ShortcutField($0) }
                 } footer: {
                     HStack {
-                        Text("In the area picker: Space toggles window mode, Esc cancels.").foregroundStyle(.secondary)
+                        Text("In the picker: drag for an area, click for a window, Esc cancels.").foregroundStyle(.secondary)
                         Spacer()
                         Button("Reset to Defaults") {
                             Action.allCases.forEach { Prefs.d.removeObject(forKey: $0.key) }
@@ -352,6 +355,7 @@ struct RecordingSettings: View {
     @AppStorage("cursor") var cursor = true
     @AppStorage("clicks") var clicks = false
     @AppStorage("mic") var mic = false
+    @AppStorage("micID") var micID = ""
     @AppStorage("sysAudio") var sysAudio = false
     @AppStorage("webcam") var webcam = false
     @AppStorage("gifFps") var gifFps = 15
@@ -370,6 +374,11 @@ struct RecordingSettings: View {
                 Toggle("Highlight clicks", isOn: $clicks)
                 Toggle("Show webcam overlay", isOn: $webcam)
                 Toggle("Record microphone", isOn: $mic)
+                Picker("Microphone", selection: $micID) {
+                    Text("System Default").tag("")
+                    ForEach(Microphones.all, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
+                }
+                .disabled(!mic)
                 Toggle("Record system audio", isOn: $sysAudio)
             }
             Section("GIF") {
@@ -485,22 +494,41 @@ enum Desktop {
 }
 
 enum Toast {
-    @MainActor static func show(_ text: String, seconds: Double = 1.6) {
+    static var current: NSPanel?
+
+    @MainActor static func show(_ text: String, icon: String? = nil, seconds: Double = 1.6) {
+        current?.orderOut(nil)
+        let symbol = icon ?? (text.contains("fail") || text.contains("Couldn't") || text.contains("Allow") ? "exclamationmark.triangle.fill" : nil)
         let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
+        panel.hasShadow = true
         panel.level = .statusBar
         panel.ignoresMouseEvents = true
-        let host = NSHostingView(rootView: Text(text).font(.system(size: 14, weight: .medium)).multilineTextAlignment(.center)
-            .padding(.horizontal, 18).padding(.vertical, 12)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)))
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let host = NSHostingView(rootView: HStack(alignment: .firstTextBaseline, spacing: 10) {
+            if let symbol { Image(systemName: symbol).foregroundStyle(symbol.hasPrefix("exclamation") ? .yellow : .white) }
+            Text(text).multilineTextAlignment(.leading).frame(maxWidth: 420, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 13, weight: .medium))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 6).padding(.vertical, 4)
+        .glass(cornerRadius: 12))
         panel.contentView = host
         panel.setContentSize(host.fittingSize)
-        if let s = NSScreen.main?.visibleFrame {
-            panel.setFrameOrigin(NSPoint(x: s.midX - host.fittingSize.width / 2, y: s.maxY - host.fittingSize.height - 40))
+        if let s = QuickOverlay.visibleFrame {
+            panel.setFrameOrigin(NSPoint(x: s.midX - host.fittingSize.width / 2, y: s.maxY - host.fittingSize.height - 24))
         }
+        panel.alphaValue = 0
         panel.orderFrontRegardless()
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { panel.orderOut(nil) }
+        current = panel
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.15; panel.animator().alphaValue = 1 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.25; panel.animator().alphaValue = 0 }) {
+                panel.orderOut(nil)
+                if current === panel { current = nil }
+            }
+        }
     }
 }
 

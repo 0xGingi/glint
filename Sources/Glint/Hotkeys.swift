@@ -3,6 +3,19 @@ import Carbon.HIToolbox
 import SwiftUI
 
 enum Action: String, CaseIterable, Identifiable {
+    var icon: String {
+        switch self {
+        case .area: "rectangle.dashed"
+        case .previous: "arrow.uturn.backward.square"
+        case .fullscreen: "macwindow"
+        case .window: "macwindow.on.rectangle"
+        case .scrolling: "arrow.up.and.down.text.horizontal"
+        case .ocr: "text.viewfinder"
+        case .record: "record.circle"
+        case .recordGIF: "photo.stack"
+        }
+    }
+
     case area, previous, fullscreen, window, scrolling, ocr, record, recordGIF
     var id: Self { self }
 

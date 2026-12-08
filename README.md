@@ -8,13 +8,13 @@ An open-source macOS screenshot and screen-recording app, with your own server f
 
 | | |
 |---|---|
-| Capture area `⌥⇧4` | Frozen-screen picker with a crosshair, pixel magnifier and live size. Click (no drag) to grab the window under the cursor. Space switches to window mode. |
+| Capture area `⌥⇧4` | Frozen-screen picker, same look as the recording picker. Drag for an area (live size shown), click to grab the window under the cursor (or the whole display on the desktop). Esc cancels. |
 | Capture previous area `⌥⇧1` | Re-shoots the last region. |
 | Capture fullscreen `⌥⇧3` / Self-timer | Captures the display under the mouse. |
 | Capture window `⌥⇧5` | Captures one window on its own, even if it's covered. Can add a background and padding automatically. |
 | Scrolling capture `⌥⇧7` | Scroll yourself, or press **Auto-scroll** and Glint scrolls to the bottom and stops. Handles scrolling back up and sticky headers/footers. |
 | Capture text (OCR) `⌥⇧2` | On-device text recognition; the text goes to your clipboard. |
-| Record screen `⌥⇧6` | Pick an area on the live screen (or click a window / the desktop), adjust it with handles, set options in the bar (Video/GIF, cursor, clicks, webcam, mic, system audio), then Record (↩) with a 3-2-1 countdown. While recording: outside is dimmed but clickable, floating bar with timer, Pause, Restart, Discard, Stop. Click the menu bar icon to stop. |
+| Record screen `⌥⇧6` | Pick an area on the live screen (or click a window / the desktop), adjust it with handles, set options in the bar (Video/GIF, cursor, clicks, webcam, microphone with device picker, computer audio), then Record (↩) with a 3-2-1 countdown. While recording: outside is dimmed but clickable, floating bar with timer, Pause, Restart, Discard, Stop. Click the menu bar icon to stop. |
 | **Record GIF** `⌥⇧8` | Same flow in GIF mode (also in the menu bar dropdown), with a progress bar while the GIF is made. Frame rate and max width in Settings → Recording. |
 
 **After capture**: Quick Access thumbnail (Copy, Save As, Annotate, Upload, Pin, Show in Finder, drag into any app; Trim and Convert to GIF for videos), pin to screen, recent captures, hide desktop icons.

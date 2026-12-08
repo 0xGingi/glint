@@ -59,6 +59,14 @@ struct QuickView: View {
 
     var isVideo: Bool { ["mp4", "mov"].contains(url.pathExtension.lowercased()) }
 
+    var kind: String? {
+        switch url.pathExtension.lowercased() {
+        case "gif": "GIF"
+        case "mp4", "mov": "VIDEO"
+        default: nil
+        }
+    }
+
     var body: some View {
         ZStack {
             Group {
@@ -67,11 +75,19 @@ struct QuickView: View {
             .frame(width: QuickOverlay.size.width, height: QuickOverlay.size.height)
             .clipped()
 
+            if !hover, let kind {
+                Text(kind).font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(.black.opacity(0.6), in: Capsule())
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .padding(10)
+            }
+
             if hover {
-                Color.black.opacity(0.5)
+                Rectangle().fill(.black.opacity(0.55))
                 VStack(spacing: 8) {
-                    pill("Copy") { Clip.copy(file: url); close() }
-                    pill("Save As…") { saveAs() }
+                    pill("Copy", "doc.on.doc") { Clip.copy(file: url); close() }
+                    pill("Save As…", "square.and.arrow.down") { saveAs() }
                 }
                 VStack {
                     HStack {
@@ -95,29 +111,56 @@ struct QuickView: View {
                         }
                     }
                 }
-                .padding(10)
+                .padding(8)
             }
         }
         .frame(width: QuickOverlay.size.width, height: QuickOverlay.size.height)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.18)))
-        .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.15)))
+        .environment(\.colorScheme, .dark)
+        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
         .onDrag { NSItemProvider(contentsOf: url) ?? NSItemProvider() }
+        .contextMenu {
+            Button("Copy") { Clip.copy(file: url); close() }
+            Button("Save As…") { saveAs() }
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]); close() }
+            Button("Upload & Copy Link") { Uploader.upload(url); close() }
+            Divider()
+            if isVideo {
+                Button("Trim…") { Trim.open(url); close() }
+                Button("Convert to GIF") { makeGIF() }
+            } else {
+                Button("Annotate…") { Editor.open(url); close() }
+                Button("Pin to Screen") { Pin.show(url); close() }
+            }
+            Divider()
+            Button("Delete", role: .destructive) { try? FileManager.default.trashItem(at: url, resultingItemURL: nil); close() }
+            Button("Close", action: close)
+        }
         .task { thumb = await Self.thumbnail(url, video: isVideo) }
     }
 
-    func pill(_ title: String, _ action: @escaping () -> Void) -> some View {
+    func pill(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title).font(.system(size: 13, weight: .semibold)).frame(width: 110, height: 30)
-                .background(.white.opacity(0.92), in: Capsule()).foregroundStyle(.black)
-        }.buttonStyle(.plain)
+            Label(title, systemImage: symbol).font(.system(size: 13, weight: .semibold))
+                .frame(width: 124, height: 32)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.18)))
+                .foregroundStyle(.white)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(GlassPress())
     }
 
     func icon(_ symbol: String, _ help: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 13, weight: .semibold)).frame(width: 28, height: 28)
-                .background(.white.opacity(0.92), in: Circle()).foregroundStyle(.black)
-        }.buttonStyle(.plain).help(help)
+            Image(systemName: symbol).font(.system(size: 12, weight: .semibold)).frame(width: 28, height: 28)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(.white.opacity(0.18)))
+                .foregroundStyle(.white)
+                .contentShape(Circle())
+        }
+        .buttonStyle(GlassPress()).help(help)
     }
 
     func saveAs() {

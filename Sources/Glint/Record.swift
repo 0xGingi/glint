@@ -34,6 +34,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate {
         cfg.showsCursor = Prefs.d.bool(forKey: "cursor")
         cfg.capturesAudio = !gif && Prefs.d.bool(forKey: "sysAudio")
         cfg.captureMicrophone = !gif && Prefs.d.bool(forKey: "mic")
+        if cfg.captureMicrophone { cfg.microphoneCaptureDeviceID = Microphones.resolved(Prefs.d.string(forKey: "micID") ?? "") }
         do {
             let ids = included.map { CGWindowID($0.windowNumber) }
             let stream = SCStream(filter: try Capture.filter(screen, await Capture.content(), including: ids), configuration: cfg, delegate: nil)

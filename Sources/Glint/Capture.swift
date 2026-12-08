@@ -59,7 +59,7 @@ enum OCR {
     }
 }
 
-// MARK: - Area / window picker (frozen-screen overlay with magnifier)
+// MARK: - Area / window picker (same look as the recording picker, over a frozen copy of the screen)
 
 struct Selection {
     let screen: NSScreen
@@ -77,29 +77,27 @@ struct Selection {
 @MainActor
 final class AreaPicker {
     static var active: AreaPicker?
-    let allowWindow: Bool
-    var windowMode: Bool
-    let hint: String?
+    let allowWindow: Bool // a click returns the window itself (captured on its own) rather than just its rect
+    let hint: String
     var windows: [NSWindow] = []
-    var targets: [(id: CGWindowID, frame: CGRect)] = [] // global CG coords, front-to-back
+    let targets = AreaPicker.windowList() // global CG coords, front-to-back
     var cont: CheckedContinuation<Selection?, Never>?
 
-    init(allowWindow: Bool, windowMode: Bool, hint: String?) {
+    init(allowWindow: Bool, hint: String) {
         self.allowWindow = allowWindow
-        self.windowMode = windowMode
         self.hint = hint
     }
 
-    static func pick(allowWindow: Bool, startInWindowMode: Bool = false, hint: String? = nil) async -> Selection? {
-        guard active == nil else { return nil }
-        let picker = AreaPicker(allowWindow: allowWindow, windowMode: startInWindowMode, hint: hint)
+    static func pick(allowWindow: Bool, hint: String = "Drag to select an area · Click a window or the desktop · Esc to cancel") async -> Selection? {
+        guard active == nil, RecordSession.current == nil else { return nil }
+        let picker = AreaPicker(allowWindow: allowWindow, hint: hint)
         active = picker
         var shots: [(NSScreen, CGImage)] = []
         do {
             for s in NSScreen.screens { shots.append((s, try await Capture.shoot(screen: s))) }
         } catch {
             active = nil
-            Toast.show("Couldn't capture the screen: \(error.localizedDescription)\nCheck System Settings → Privacy & Security → Screen & System Audio Recording", seconds: 5)
+            Toast.show("Couldn't capture the screen: \(error.localizedDescription)\nCheck System Settings → Privacy & Security → Screen & System Audio Recording", icon: "exclamationmark.triangle", seconds: 5)
             return nil
         }
         return await withCheckedContinuation { c in
@@ -109,7 +107,6 @@ final class AreaPicker {
     }
 
     func present(_ shots: [(NSScreen, CGImage)]) {
-        targets = Self.windowList()
         let mouse = NSEvent.mouseLocation
         for (screen, image) in shots {
             let w = OverlayWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -119,13 +116,13 @@ final class AreaPicker {
             w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
             let view = PickerView(picker: self, screen: screen, image: image)
             view.mouse = CGPoint(x: mouse.x - screen.frame.minX, y: screen.frame.maxY - mouse.y)
+            view.updateHover()
             w.contentView = view
             w.orderFrontRegardless()
             windows.append(w)
             if screen.frame.contains(mouse) {
                 w.makeKey()
                 w.makeFirstResponder(view)
-                view.updateHover()
             }
         }
         NSApp.activate()
@@ -137,12 +134,6 @@ final class AreaPicker {
         AreaPicker.active = nil
         cont?.resume(returning: sel)
         cont = nil
-    }
-
-    func toggleMode() {
-        guard allowWindow else { return }
-        windowMode.toggle()
-        for w in windows { (w.contentView as? PickerView)?.start = nil; w.contentView?.needsDisplay = true }
     }
 
     static func windowList() -> [(id: CGWindowID, frame: CGRect)] {
@@ -165,8 +156,8 @@ final class OverlayWindow: NSWindow {
 final class PickerView: NSView {
     unowned let picker: AreaPicker
     let screen: NSScreen
-    let image: CGImage
-    let nsImage: NSImage
+    let image: NSImage
+    let frozen: CGImage
     var start: CGPoint?
     var current = CGPoint.zero
     var mouse = CGPoint.zero
@@ -175,8 +166,8 @@ final class PickerView: NSView {
     init(picker: AreaPicker, screen: NSScreen, image: CGImage) {
         self.picker = picker
         self.screen = screen
-        self.image = image
-        nsImage = NSImage(cgImage: image, size: screen.frame.size)
+        frozen = image
+        self.image = NSImage(cgImage: image, size: screen.frame.size)
         super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
     }
 
@@ -194,20 +185,14 @@ final class PickerView: NSView {
 
     override func cursorUpdate(with event: NSEvent) { NSCursor.crosshair.set() }
 
-    var selection: CGRect? {
+    var dragRect: CGRect? {
         guard let s = start else { return nil }
-        return CGRect(x: min(s.x, current.x), y: min(s.y, current.y), width: abs(s.x - current.x), height: abs(s.y - current.y))
-    }
-
-    // Screen-local (top-left) <-> global CG (top-left of the primary display).
-    var cgOrigin: CGPoint {
-        let primaryHeight = NSScreen.screens[0].frame.height
-        return CGPoint(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY)
+        return RegionView.normalized(s, current).intersection(bounds)
     }
 
     func updateHover() {
-        let g = CGPoint(x: mouse.x + cgOrigin.x, y: mouse.y + cgOrigin.y)
-        hover = picker.targets.first { $0.frame.contains(g) }.map { ($0.id, $0.frame.offsetBy(dx: -cgOrigin.x, dy: -cgOrigin.y)) }
+        let g = CGPoint(x: mouse.x + screen.cgOrigin.x, y: mouse.y + screen.cgOrigin.y)
+        hover = picker.targets.first { $0.frame.contains(g) }.map { ($0.id, $0.frame.offsetBy(dx: -screen.cgOrigin.x, dy: -screen.cgOrigin.y)) }
     }
 
     func point(_ e: NSEvent) -> CGPoint { convert(e.locationInWindow, from: nil) }
@@ -215,19 +200,13 @@ final class PickerView: NSView {
     override func mouseMoved(with e: NSEvent) {
         mouse = point(e)
         NSCursor.crosshair.set()
-        if picker.windowMode { updateHover() }
+        updateHover()
         needsDisplay = true
     }
 
     override func mouseDown(with e: NSEvent) {
-        mouse = point(e)
-        if picker.windowMode {
-            updateHover()
-            if let h = hover { picker.finish(Selection(screen: screen, rect: h.rect, frozen: image, windowID: h.id)) }
-            return
-        }
-        start = mouse
-        current = mouse
+        start = point(e)
+        current = start!
     }
 
     override func mouseDragged(with e: NSEvent) {
@@ -237,96 +216,31 @@ final class PickerView: NSView {
     }
 
     override func mouseUp(with e: NSEvent) {
-        guard !picker.windowMode, let r = selection else { return }
-        if r.width < 4 || r.height < 4 { // a plain click captures the window under the cursor
-            start = nil
-            updateHover()
-            if picker.allowWindow, let h = hover { picker.finish(Selection(screen: screen, rect: h.rect, frozen: image, windowID: h.id)) }
-            needsDisplay = true
-            return
+        let r = dragRect ?? .zero
+        start = nil
+        if r.width > 4, r.height > 4 { return picker.finish(Selection(screen: screen, rect: r.integral, frozen: frozen)) }
+        // A click: the window under the cursor, or the whole screen on the desktop.
+        updateHover()
+        if let h = hover {
+            picker.finish(Selection(screen: screen, rect: h.rect.intersection(bounds), frozen: frozen, windowID: picker.allowWindow ? h.id : nil))
+        } else {
+            picker.finish(Selection(screen: screen, rect: bounds, frozen: frozen))
         }
-        picker.finish(Selection(screen: screen, rect: r.integral, frozen: image))
     }
 
     override func keyDown(with e: NSEvent) {
-        switch e.keyCode {
-        case 53: picker.finish(nil) // Esc
-        case 49: picker.toggleMode(); updateHover() // Space
-        default: super.keyDown(with: e)
-        }
+        if e.keyCode == 53 { picker.finish(nil) } else { super.keyDown(with: e) } // esc
     }
 
     override func draw(_ dirty: NSRect) {
-        nsImage.draw(in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
-        let hole = picker.windowMode ? hover?.rect : selection
-        let dim = NSBezierPath(rect: bounds)
-        if let hole { dim.append(NSBezierPath(rect: hole)); dim.windingRule = .evenOdd }
-        NSColor.black.withAlphaComponent(0.35).setFill()
-        dim.fill()
-
+        image.draw(in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
+        let hole = dragRect ?? hover?.rect.intersection(bounds)
+        SelectionStyle.dim(bounds, hole: hole, alpha: 0.3)
         if let hole {
-            if picker.windowMode {
-                NSColor.systemBlue.withAlphaComponent(0.22).setFill()
-                NSBezierPath(rect: hole).fill()
-            }
-            NSColor.white.setStroke()
-            let border = NSBezierPath(rect: hole.insetBy(dx: -0.5, dy: -0.5))
-            border.lineWidth = 1
-            border.stroke()
+            SelectionStyle.outline(hole)
+            if dragRect != nil { SelectionStyle.sizeLabel(hole) }
         }
-        if picker.windowMode {
-            pill("Click a window · Space for area · Esc to cancel", at: CGPoint(x: bounds.midX, y: 40), centered: true)
-            return
-        }
-        if let sel = selection {
-            pill("\(Int(sel.width)) × \(Int(sel.height))", at: CGPoint(x: sel.maxX - 4, y: sel.maxY + 8), alignRight: true)
-        } else {
-            NSColor.white.withAlphaComponent(0.4).setStroke()
-            let cross = NSBezierPath()
-            cross.move(to: CGPoint(x: 0, y: mouse.y)); cross.line(to: CGPoint(x: bounds.maxX, y: mouse.y))
-            cross.move(to: CGPoint(x: mouse.x, y: 0)); cross.line(to: CGPoint(x: mouse.x, y: bounds.maxY))
-            cross.lineWidth = 1
-            cross.stroke()
-            pill(picker.hint ?? "Drag to capture · Click for window · Space for window mode", at: CGPoint(x: bounds.midX, y: 40), centered: true)
-        }
-        drawMagnifier()
-    }
-
-    func drawMagnifier() {
-        let scale = CGFloat(image.width) / bounds.width
-        let n = 15, size: CGFloat = 120
-        let src = CGRect(x: Int(mouse.x * scale) - n / 2, y: Int(mouse.y * scale) - n / 2, width: n, height: n)
-        guard let crop = image.cropping(to: src) else { return }
-        var o = CGPoint(x: mouse.x + 24, y: mouse.y + 24)
-        if o.x + size > bounds.maxX { o.x = mouse.x - 24 - size }
-        if o.y + size + 30 > bounds.maxY { o.y = mouse.y - 24 - size - 30 }
-        let box = CGRect(origin: o, size: CGSize(width: size, height: size))
-
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10).addClip()
-        NSGraphicsContext.current?.imageInterpolation = .none
-        NSImage(cgImage: crop, size: .zero).draw(in: box, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
-        let cell = size / CGFloat(n)
-        NSColor.systemRed.setStroke()
-        NSBezierPath(rect: CGRect(x: box.minX + CGFloat(n / 2) * cell, y: box.minY + CGFloat(n / 2) * cell, width: cell, height: cell)).stroke()
-        NSGraphicsContext.restoreGraphicsState()
-        NSColor.white.setStroke()
-        let ring = NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10)
-        ring.lineWidth = 2
-        ring.stroke()
-        pill("\(Int(mouse.x)), \(Int(mouse.y))", at: CGPoint(x: box.midX, y: box.maxY + 6), centered: true)
-    }
-
-    func pill(_ text: String, at p: CGPoint, centered: Bool = false, alignRight: Bool = false) {
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.white]
-        let s = NSAttributedString(string: text, attributes: attrs)
-        let size = s.size()
-        var r = CGRect(x: p.x, y: p.y, width: size.width + 14, height: size.height + 6)
-        if centered { r.origin.x -= r.width / 2 }
-        if alignRight { r.origin.x -= r.width }
-        NSColor.black.withAlphaComponent(0.75).setFill()
-        NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6).fill()
-        s.draw(at: CGPoint(x: r.minX + 7, y: r.minY + 3))
+        if start == nil { SelectionStyle.hint(picker.hint, in: bounds) }
     }
 }
 
@@ -364,6 +278,7 @@ final class ScrollCapture: ObservableObject {
     var stitch = Stitch()
     var running = true
     @Published var auto = false
+    @Published var height = 0 // points captured so far
     var border: NSWindow?
     var hud: NSPanel?
 
@@ -395,6 +310,7 @@ final class ScrollCapture: ObservableObject {
             }
             if let img = try? await Capture.shoot(screen: screen, rect: rect), running {
                 let moved = stitch.add(img)
+                height = Int(CGFloat(stitch.strips.reduce(0) { $0 + $1.height }) / scale)
                 if auto {
                     still = moved ? 0 : still + 1
                     if still >= 4 { return onDone() } // reached the bottom
@@ -433,12 +349,20 @@ struct ScrollHUD: View {
     @ObservedObject var capture: ScrollCapture
     var body: some View {
         HStack(spacing: 10) {
-            Text(capture.auto ? "Auto-scrolling…" : "Scroll down slowly…").font(.system(size: 13, weight: .medium)).frame(width: 140, alignment: .leading)
-            Button(capture.auto ? "Pause" : "Auto-scroll") { capture.toggleAuto() }
-            Button("Done", action: capture.onDone).keyboardShortcut(.defaultAction)
+            Image(systemName: "arrow.up.and.down.text.horizontal")
+                .foregroundStyle(.white.opacity(0.7))
+                .symbolEffect(.pulse, isActive: capture.auto)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(capture.auto ? "Auto-scrolling…" : "Scroll down slowly").font(.system(size: 13, weight: .semibold))
+                Text("\(capture.height) px captured").font(.system(size: 11).monospacedDigit()).foregroundStyle(.white.opacity(0.55))
+            }
+            .frame(width: 130, alignment: .leading)
+            Glass.separator
+            Glass.icon(capture.auto ? "pause.fill" : "play.fill", capture.auto ? "Pause auto-scroll" : "Auto-scroll") { capture.toggleAuto() }
+            Glass.pill("Done", symbol: "checkmark", trailing: "↩", action: capture.onDone)
+                .keyboardShortcut(.defaultAction)
         }
-        .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .glass()
     }
 }
 
