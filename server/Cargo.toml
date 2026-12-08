@@ -1,0 +1,11 @@
+[package]
+name = "glint-server"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+tiny_http = "0.12"
+
+[profile.release]
+strip = true
+lto = true

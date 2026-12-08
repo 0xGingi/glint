@@ -1,0 +1,9 @@
+services:
+  glint:
+    image: ghcr.io/0xgingi/glint-server:latest   # or replace with `build: .` to build from source
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    environment:
+      GLINT_TOKEN: change-me-to-a-long-random-string
+      PUBLIC_URL: https://shots.example.com   # the public URL your reverse proxy serves
+    volumes: ["./data:/data"]
