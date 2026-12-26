@@ -77,10 +77,9 @@ struct HistoryView: View {
             } else {
                 List(store.items) { u in
                     HStack(spacing: 12) {
-                        Group {
-                            if let img = NSImage(contentsOfFile: u.file) { Image(nsImage: img).resizable().scaledToFill() } else {
-                                Image(systemName: "film").foregroundStyle(.secondary)
-                            }
+                        ZStack {
+                            Image(systemName: "photo").foregroundStyle(.secondary)
+                            Thumbnail(url: URL(fileURLWithPath: u.file))
                         }
                         .frame(width: 64, height: 40).clipped().background(.quaternary).clipShape(RoundedRectangle(cornerRadius: 5))
                         VStack(alignment: .leading, spacing: 2) {

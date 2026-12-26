@@ -152,6 +152,7 @@ struct ShortcutField: View {
     @AppStorage var raw: String?
     @State private var recording = false
     @State private var monitor: Any?
+    private static var stopActive: (() -> Void)? // only one field records at a time
 
     init(_ action: Action) {
         self.action = action
@@ -173,9 +174,13 @@ struct ShortcutField: View {
             }
         }
         .onDisappear { if recording { stop() } }
+        // Closing the window doesn't fire onDisappear, and hotkeys stay off for as long as we're recording one.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in if recording { stop() } }
     }
 
     func start() {
+        Self.stopActive?()
+        Self.stopActive = stop
         recording = true
         HotKeys.suspend() // so pressing the old combo doesn't fire it
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
@@ -189,6 +194,7 @@ struct ShortcutField: View {
     }
 
     func stop() {
+        Self.stopActive = nil
         recording = false
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil

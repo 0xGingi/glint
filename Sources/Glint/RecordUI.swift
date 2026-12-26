@@ -6,7 +6,7 @@ import SwiftUI
 /// selecting → adjusting (handles + options bar) → countdown → recording ⇄ paused → finishing.
 @MainActor
 final class RecordSession: ObservableObject {
-    enum Phase: Equatable { case selecting, adjusting, countdown(Int), recording, paused, finishing }
+    enum Phase: Equatable { case selecting, adjusting, countdown(Int), starting, recording, paused, finishing }
 
     static var current: RecordSession?
 
@@ -16,7 +16,7 @@ final class RecordSession: ObservableObject {
     @Published var progress: Double?
     var screen: NSScreen?
     var rect = CGRect.zero // screen-local points, origin top-left
-    var overlays: [RegionWindow] = []
+    var overlays: [OverlayWindow] = []
     var bar: NSPanel?
     var camera: CameraBubble?
     let recorder = Recorder()
@@ -28,7 +28,11 @@ final class RecordSession: ObservableObject {
     let onFinish: (URL) -> Void
     let onState: () -> Void
 
+    private var work: Task<Void, Never>?
+
     var isRecording: Bool { phase == .recording || phase == .paused }
+    /// The area overlay owns the screen, so no other picker can open.
+    var isPicking: Bool { !isRecording && phase != .finishing }
     var timeString: String { String(format: "%d:%02d", Int(elapsed) / 60, Int(elapsed) % 60) }
 
     init(gif: Bool, onFinish: @escaping (URL) -> Void, onState: @escaping () -> Void) {
@@ -37,14 +41,10 @@ final class RecordSession: ObservableObject {
         self.onState = onState
         let mouse = NSEvent.mouseLocation
         for screen in NSScreen.screens {
-            let w = RegionWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
-            w.setFrame(screen.frame, display: false)
+            let w = OverlayWindow(screen: screen)
             w.isOpaque = false
             w.backgroundColor = .clear
             w.ignoresMouseEvents = false // receive clicks on transparent pixels too
-            w.level = .screenSaver
-            w.acceptsMouseMovedEvents = true
-            w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
             let view = RegionView(session: self, screen: screen)
             w.contentView = view
             w.orderFrontRegardless()
@@ -88,6 +88,7 @@ final class RecordSession: ObservableObject {
                 }
                 guard phase == .adjusting, camera == nil else { return }
                 camera = CameraBubble(screen: screen, rect: rect)
+                if camera == nil { Toast.show("Couldn't open the camera") }
             }
         } else {
             camera?.close()
@@ -103,6 +104,8 @@ final class RecordSession: ObservableObject {
 
     func countdown(_ n: Int) {
         guard n > 0 else {
+            phase = .starting // set before the task runs, so a second Return can't start it twice
+            redraw()
             Task { await begin() }
             return
         }
@@ -116,13 +119,23 @@ final class RecordSession: ObservableObject {
 
     func begin() async {
         guard let screen else { return }
+        recorder.onInterrupted = { [weak self] error in
+            // macOS also reports this for streams we end ourselves; those need no message.
+            guard let self, RecordSession.current === self, self.phase != .finishing else { return }
+            Toast.show("Recording stopped: \(error.localizedDescription)", seconds: 3)
+            if self.isRecording { self.stop() } else { self.close() } // keep what there is
+        }
         do {
-            if !gif, Prefs.d.bool(forKey: "mic") { _ = await AVCaptureDevice.requestAccess(for: .audio) }
+            if !gif, Prefs.d.bool(forKey: "mic"), await !AVCaptureDevice.requestAccess(for: .audio) {
+                Prefs.d.set(false, forKey: "mic")
+                Toast.show("Recording without the microphone. Allow Glint in System Settings → Privacy & Security → Microphone", seconds: 3)
+            }
             try await recorder.start(screen: screen, rect: rect, gif: gif, camera: camera)
         } catch {
             Toast.show("Couldn't start recording: \(error.localizedDescription)", seconds: 3)
             return close()
         }
+        guard RecordSession.current === self else { return await recorder.discard() } // cancelled while starting
         // The dim stays (it's excluded from the capture) but clicks go through to whatever you're recording.
         for w in overlays {
             w.ignoresMouseEvents = true
@@ -144,12 +157,22 @@ final class RecordSession: ObservableObject {
         onState()
     }
 
+    /// Pause, resume, restart, discard and stop all work on the same stream, so they run one after another.
+    private func enqueue(_ op: @escaping @MainActor () async -> Void) {
+        let previous = work
+        work = Task {
+            await previous?.value
+            await op()
+        }
+    }
+
     func togglePause() {
-        Task {
+        enqueue { [self] in
             if phase == .recording {
-                await recorder.pause()
                 accumulated += segmentStart.map { Date().timeIntervalSince($0) } ?? 0
                 segmentStart = nil
+                await recorder.pause()
+                guard phase == .recording else { return } // stopped meanwhile
                 phase = .paused
             } else if phase == .paused {
                 do { try recorder.resume() } catch { return Toast.show("Couldn't resume: \(error.localizedDescription)", seconds: 3) }
@@ -162,9 +185,10 @@ final class RecordSession: ObservableObject {
     }
 
     func restart() {
-        guard isRecording else { return }
-        Task {
+        enqueue { [self] in
+            guard isRecording else { return }
             do { try await recorder.restart() } catch { return Toast.show("Couldn't restart: \(error.localizedDescription)", seconds: 3) }
+            guard isRecording else { return } // stopped meanwhile
             accumulated = 0
             elapsed = 0
             segmentStart = Date()
@@ -174,36 +198,48 @@ final class RecordSession: ObservableObject {
     }
 
     func discard() {
-        Task {
+        guard isRecording else { return }
+        wrapUp()
+        bar?.orderOut(nil)
+        enqueue { [self] in
             await recorder.discard()
             close()
         }
     }
 
-    func stop() {
-        guard isRecording else { return }
+    /// Recording is over: everything but the bar goes away.
+    private func wrapUp() {
         phase = .finishing
         tick?.invalidate()
         overlays.forEach { $0.orderOut(nil) }
         camera?.close()
         camera = nil
-        showBar()
         onState()
-        Task {
+    }
+
+    func stop() {
+        guard isRecording else { return }
+        wrapUp()
+        showBar()
+        enqueue { [self] in
             defer { close() }
             guard let video = await recorder.stop() else { return Toast.show("Nothing was recorded") }
-            do {
-                if gif {
+            if gif {
+                do {
                     let out = try await GIF.make(from: video, to: Store.newURL("gif")) { [weak self] p in self?.progress = p }
                     try? FileManager.default.removeItem(at: video)
-                    onFinish(out)
-                } else {
-                    let out = Store.newURL("mp4")
-                    try FileManager.default.moveItem(at: video, to: out)
-                    onFinish(out)
+                    return onFinish(out)
+                } catch {
+                    Toast.show("GIF failed, saving the video instead: \(error.localizedDescription)", seconds: 3)
                 }
+            }
+            do {
+                let out = Store.newURL("mp4")
+                try FileManager.default.moveItem(at: video, to: out)
+                onFinish(out)
             } catch {
-                Toast.show("Saving failed: \(error.localizedDescription)", seconds: 3)
+                NSWorkspace.shared.activateFileViewerSelecting([video]) // still in the temp folder; don't lose it
+                Toast.show("Saving failed: \(error.localizedDescription)", seconds: 4)
             }
         }
     }
@@ -229,12 +265,7 @@ final class RecordSession: ObservableObject {
 
     func showBar() {
         if bar == nil {
-            let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-            p.isOpaque = false
-            p.backgroundColor = .clear
-            p.hasShadow = true
-            p.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            let p = NSPanel.floating(level: .aboveOverlay)
             p.contentView = NSHostingView(rootView: RecordBar(s: self))
             bar = p
         }
@@ -257,15 +288,6 @@ final class RecordSession: ObservableObject {
     }
 
     func redraw() { overlays.forEach { $0.contentView?.needsDisplay = true } }
-}
-
-extension NSScreen {
-    /// This screen's top-left corner in global CG coordinates (origin top-left of the primary display).
-    var cgOrigin: CGPoint { CGPoint(x: frame.minX, y: NSScreen.screens[0].frame.height - frame.maxY) }
-}
-
-final class RegionWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
 }
 
 // MARK: - Area overlay: select, then move/resize
@@ -396,22 +418,26 @@ final class RegionView: NSView {
     override func mouseUp(with e: NSEvent) {
         defer { grab = .none; updateCursor() }
         switch grab {
-        case .new:
+        case let .new(_, previous):
             if s.phase == .selecting {
                 let r = dragRect ?? .zero
                 dragRect = nil
                 // A click (no drag) records the window under the cursor, or the whole screen.
                 s.select(screen, (r.width > 8 && r.height > 8 ? r : hover ?? bounds).integral)
-            } else if s.rect.width < 20 || s.rect.height < 20, case let .new(_, previous) = grab {
-                s.rect = previous
-                s.rectChanged()
+            } else {
+                settle(previous)
             }
-        case .move, .resize:
-            s.rect = s.rect.integral
-            s.rectChanged()
+        case let .move(_, previous), let .resize(_, _, previous):
+            settle(previous)
         case .none:
             break
         }
+    }
+
+    /// Ends a drag on whole points, or back where it was if the area got too small to record.
+    func settle(_ previous: CGRect) {
+        s.rect = s.rect.width < 20 || s.rect.height < 20 ? previous : s.rect.integral
+        s.rectChanged()
     }
 
     override func keyDown(with e: NSEvent) {
@@ -442,9 +468,10 @@ final class RegionView: NSView {
             SelectionStyle.outline(s.rect)
             SelectionStyle.sizeLabel(s.rect)
             handles.forEach { SelectionStyle.handle(at: $0.2) }
-        case let .countdown(n):
+        case .countdown, .starting:
             SelectionStyle.dim(bounds, hole: s.rect, alpha: 0.5)
             SelectionStyle.outline(s.rect)
+            guard case let .countdown(n) = s.phase else { return }
             let d: CGFloat = 132
             let c = CGRect(x: s.rect.midX - d / 2, y: s.rect.midY - d / 2, width: d, height: d)
             NSColor.black.withAlphaComponent(0.6).setFill()
@@ -558,7 +585,7 @@ struct RecordBar: View {
                 .frame(minWidth: 36, alignment: .leading)
             if s.phase == .paused { badge("PAUSED", .yellow) }
             if s.gif { badge("GIF", .white) }
-            if !s.gif, mic { Image(systemName: "mic.fill").font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)).help(Microphones.name(micID)) }
+            if !s.gif, mic { Image(systemName: "mic.fill").font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)).help("Recording the microphone") }
             Glass.separator
             Glass.icon(s.phase == .paused ? "play.fill" : "pause.fill", s.phase == .paused ? "Resume" : "Pause") { s.togglePause() }
             Glass.icon("arrow.counterclockwise", "Restart") { s.restart() }

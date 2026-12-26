@@ -206,7 +206,7 @@ curl -X DELETE \
 │   ├── Overlay.swift     # Quick Access thumbnails and pinned screenshots
 │   ├── Record.swift      # Screen/audio recording, pause/resume segments, GIF export, video trim
 │   ├── RecordUI.swift    # Recording selection overlay, options bar, webcam bubble, HUD
-│   ├── Style.swift       # Shared dark-glass UI components
+│   ├── Style.swift       # Shared dark-glass UI components and window types
 │   └── Uploads.swift     # Upload client and Upload History window
 ├── server/               # Rust self-hosted share server, Dockerfile, compose.yml, black-box tests
 ├── build.sh              # Release app bundle builder and code-signer
@@ -216,10 +216,10 @@ curl -X DELETE \
 ### Running Tests
 
 ```sh
-# macOS app self-tests (scroll stitching, editor geometry, undo/redo, export)
+# macOS app self-tests (scroll stitching, editor geometry, undo/redo, crop, spotlights, export)
 swift build && .build/debug/Glint --selftest
 
-# Server black-box tests (auth, allowlist, upload, viewer, byte ranges, delete, header injection)
+# Server black-box tests (auth, allowlist, upload, viewer, byte ranges, delete, header injection, malformed requests)
 cd server && cargo build && python3 test_server.py
 ```
 
@@ -236,7 +236,7 @@ cd server && cargo build && python3 test_server.py
 To publish a new signed & notarized release and tagged Docker image:
 
 ```sh
-git tag v0.4.0 && git push --tags
+git tag vX.Y.Z && git push origin vX.Y.Z
 ```
 
 <details>

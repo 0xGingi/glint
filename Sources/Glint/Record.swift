@@ -9,12 +9,13 @@ import UniformTypeIdentifiers
 /// Captures a region with ScreenCaptureKit. Pause/resume work by recording separate segments on one
 /// running stream, which are joined when you stop.
 @MainActor
-final class Recorder: NSObject, SCRecordingOutputDelegate {
+final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate {
     var stream: SCStream?
     var output: SCRecordingOutput?
     var segments: [URL] = []
     var clicks: ClickOverlay?
-    var finished: CheckedContinuation<Void, Never>?
+    var waiting: (id: ObjectIdentifier, done: CheckedContinuation<Void, Never>)?
+    var onInterrupted: (Error) -> Void = { _ in } // the stream or the file writer died on its own
 
     func start(screen: NSScreen, rect: CGRect, gif: Bool, camera: CameraBubble?) async throws {
         // Glint's own windows are excluded from capture, except these, which belong in the video.
@@ -37,11 +38,12 @@ final class Recorder: NSObject, SCRecordingOutputDelegate {
         if cfg.captureMicrophone { cfg.microphoneCaptureDeviceID = Microphones.resolved(Prefs.d.string(forKey: "micID") ?? "") }
         do {
             let ids = included.map { CGWindowID($0.windowNumber) }
-            let stream = SCStream(filter: try Capture.filter(screen, await Capture.content(), including: ids), configuration: cfg, delegate: nil)
+            let stream = SCStream(filter: try Capture.filter(screen, await Capture.content(), including: ids), configuration: cfg, delegate: self)
             self.stream = stream
             try beginSegment()
             try await stream.startCapture()
         } catch {
+            output = nil // never started, so there's no "finished" callback to wait for
             await discard()
             throw error
         }
@@ -63,10 +65,11 @@ final class Recorder: NSObject, SCRecordingOutputDelegate {
     func endSegment() async {
         guard let stream, let out = output else { return }
         output = nil
+        let id = ObjectIdentifier(out)
         await withCheckedContinuation { c in
-            finished = c
-            do { try stream.removeRecordingOutput(out) } catch { segmentFinished() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.segmentFinished() } // safety net if the delegate never fires
+            waiting = (id, c)
+            do { try stream.removeRecordingOutput(out) } catch { segmentFinished(id) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.segmentFinished(id) } // safety net if the delegate never fires
         }
     }
 
@@ -127,19 +130,29 @@ final class Recorder: NSObject, SCRecordingOutputDelegate {
         try await ex.export(to: out, as: .mp4)
     }
 
-    func segmentFinished() {
-        finished?.resume()
-        finished = nil
+    /// Matched by id: a late callback for one segment must not cut the next one short.
+    func segmentFinished(_ id: ObjectIdentifier) {
+        if let output, ObjectIdentifier(output) == id { self.output = nil } // ended by itself
+        guard let w = waiting, w.id == id else { return }
+        waiting = nil
+        w.done.resume()
     }
 
     nonisolated func recordingOutputDidFinishRecording(_ output: SCRecordingOutput) {
-        Task { @MainActor in self.segmentFinished() }
+        let id = ObjectIdentifier(output)
+        Task { @MainActor in self.segmentFinished(id) }
+    }
+
+    /// The display went away, or the user stopped sharing from the menu bar.
+    nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
+        Task { @MainActor in self.onInterrupted(error) }
     }
 
     nonisolated func recordingOutput(_ output: SCRecordingOutput, didFailWithError error: Error) {
+        let id = ObjectIdentifier(output)
         Task { @MainActor in
-            Toast.show("Recording failed: \(error.localizedDescription)", seconds: 3)
-            self.segmentFinished()
+            self.segmentFinished(id)
+            self.onInterrupted(error)
         }
     }
 }
@@ -156,15 +169,8 @@ final class CameraBubble {
         session.sessionPreset = .high
         session.addInput(input)
         let d = min(200, rect.width / 3, rect.height / 3)
-        let f = screen.frame
-        window = NSPanel(contentRect: CGRect(x: f.minX + rect.maxX - d - 20, y: f.maxY - rect.maxY + 20, width: d, height: d),
-                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = true
-        window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1) // above the area overlay
+        window = NSPanel.floating(CGRect(x: 0, y: 0, width: d, height: d), level: .aboveOverlay)
         window.isMovableByWindowBackground = true
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary]
         let view = NSView(frame: CGRect(x: 0, y: 0, width: d, height: d))
         view.wantsLayer = true
         let layer = AVCaptureVideoPreviewLayer(session: session)
@@ -180,6 +186,7 @@ final class CameraBubble {
         }
         view.layer?.addSublayer(layer)
         window.contentView = view
+        place(screen: screen, rect: rect)
         window.orderFrontRegardless()
         let s = session
         DispatchQueue.global(qos: .userInitiated).async { s.startRunning() }
@@ -205,15 +212,9 @@ final class ClickOverlay {
     var monitor: Any?
 
     init(screen: NSScreen, rect: CGRect) {
-        let f = screen.frame
-        window = NSWindow(contentRect: CGRect(x: f.minX + rect.minX, y: f.maxY - rect.maxY, width: rect.width, height: rect.height),
-                          styleMask: .borderless, backing: .buffered, defer: false)
-        window.isOpaque = false
-        window.backgroundColor = .clear
+        window = NSPanel.floating(screen.windowFrame(rect), level: .statusBar)
         window.ignoresMouseEvents = true
         window.hasShadow = false
-        window.level = .statusBar
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary]
         let view = NSView()
         view.wantsLayer = true
         window.contentView = view
@@ -259,7 +260,8 @@ final class ClickOverlay {
 
 enum GIF {
     static func make(from url: URL, to out: URL? = nil, progress: @MainActor (Double) -> Void = { _ in }) async throws -> URL {
-        let fps = Double(max(Prefs.d.integer(forKey: "gifFps"), 1))
+        // GIF delays are whole centiseconds, so 30 fps really plays at 33. Sample at that same interval to keep real-time speed.
+        let delay = (100 / Double(max(Prefs.d.integer(forKey: "gifFps"), 1))).rounded() / 100
         let maxWidth = Prefs.d.integer(forKey: "gifWidth")
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration).seconds
@@ -268,15 +270,15 @@ enum GIF {
         gen.requestedTimeToleranceBefore = .zero
         gen.requestedTimeToleranceAfter = .zero
         if maxWidth > 0 { gen.maximumSize = CGSize(width: maxWidth, height: maxWidth * 4) } // bounding box; aspect is kept
-        let count = max(1, Int(duration * fps))
+        let count = max(1, Int(duration / delay))
         let out = out ?? url.deletingPathExtension().appendingPathExtension("gif")
         guard let dest = CGImageDestinationCreateWithURL(out as CFURL, UTType.gif.identifier as CFString, count, nil) else {
             throw GlintError("Can't write GIF")
         }
         CGImageDestinationSetProperties(dest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
-        let frame = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 1 / fps]] as CFDictionary
+        let frame = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay]] as CFDictionary
         for i in 0 ..< count {
-            let img = try await gen.image(at: CMTime(seconds: Double(i) / fps, preferredTimescale: 600)).image
+            let img = try await gen.image(at: CMTime(seconds: Double(i) * delay, preferredTimescale: 600)).image
             CGImageDestinationAddImage(dest, img, frame)
             await progress(Double(i + 1) / Double(count))
         }
@@ -289,20 +291,12 @@ enum GIF {
 
 @MainActor
 enum Trim {
-    static var windows: [NSWindow] = []
-
     static func open(_ url: URL) {
         let view = AVPlayerView()
         view.player = AVPlayer(url: url)
         view.controlsStyle = .inline
-        let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 860, height: 540), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        w.title = "Trim — \(url.lastPathComponent)"
-        w.contentView = view
-        w.isReleasedWhenClosed = false
-        w.center()
-        windows.append(w)
-        NSApp.activate()
-        w.makeKeyAndOrderFront(nil)
+        let w = DocWindow(title: "Trim — \(url.lastPathComponent)", size: CGSize(width: 860, height: 540), content: view)
+        w.onClose = { [weak view] in view?.player?.pause(); view?.player = nil } // or the sound plays on
         begin(view, w, url, tries: 30)
     }
 
@@ -313,14 +307,14 @@ enum Trim {
         }
         view.beginTrimming { result in
             DispatchQueue.main.async {
-                guard result == .okButton, let item = view.player?.currentItem else { return done(w) }
+                guard result == .okButton, let item = view.player?.currentItem else { return w.close() }
                 let start = item.reversePlaybackEndTime.isValid ? item.reversePlaybackEndTime : .zero
                 let end = item.forwardPlaybackEndTime.isValid ? item.forwardPlaybackEndTime : item.duration
                 view.player?.pause()
                 view.player = nil
                 Task {
+                    let tmp = url.deletingLastPathComponent().appendingPathComponent(".trim-\(UUID().uuidString).mp4")
                     do {
-                        let tmp = url.deletingLastPathComponent().appendingPathComponent(".trim-\(UUID().uuidString).mp4")
                         guard let ex = AVAssetExportSession(asset: item.asset, presetName: AVAssetExportPresetPassthrough) else {
                             throw GlintError("Export unavailable")
                         }
@@ -329,16 +323,12 @@ enum Trim {
                         _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
                         QuickOverlay.show(url)
                     } catch {
+                        try? FileManager.default.removeItem(at: tmp)
                         Toast.show("Trim failed: \(error.localizedDescription)", seconds: 3)
                     }
-                    done(w)
+                    w.close()
                 }
             }
         }
-    }
-
-    static func done(_ w: NSWindow) {
-        w.close()
-        windows.removeAll { $0 === w }
     }
 }

@@ -78,8 +78,13 @@ final class EditorModel: ObservableObject {
     @Published var crop: CGRect?
     @Published var live: Mark?
     @Published var selected: Int?
-    @Published var background: Int?
-    @Published var padding: CGFloat = 64
+    @Published var background: Int? { didSet { dirty = true } }
+    @Published var padding: CGFloat = 64 { didSet { dirty = true } }
+    var dirty = false // edits that haven't been saved or copied
+    var commitText = {} // set by the canvas: finishes the text being typed, if any
+    /// Edits are always PNG, so anything else (JPEG, GIF…) is saved as a new file instead of being overwritten.
+    lazy var output = savesInPlace ? url : Store.newURL("png")
+    var savesInPlace: Bool { url.pathExtension.lowercased() == "png" }
     var undoStack: [([Mark], CGRect?)] = []
     var redoStack: [([Mark], CGRect?)] = []
 
@@ -114,6 +119,7 @@ final class EditorModel: ObservableObject {
     func snapshot() {
         undoStack.append((marks, crop))
         redoStack = []
+        dirty = true
     }
 
     func add(_ m: Mark) {
@@ -123,14 +129,18 @@ final class EditorModel: ObservableObject {
     }
 
     func undo() {
+        commitText()
         guard let s = undoStack.popLast() else { return }
+        dirty = true
         redoStack.append((marks, crop))
         (marks, crop) = s
         selected = nil
     }
 
     func redo() {
+        commitText()
         guard let s = redoStack.popLast() else { return }
+        dirty = true
         undoStack.append((marks, crop))
         (marks, crop) = s
         selected = nil
@@ -156,13 +166,26 @@ final class EditorModel: ObservableObject {
     var extent: CGRect { background != nil ? content.insetBy(dx: -padding, dy: -padding) : full }
     func hitIndex(_ p: CGPoint) -> Int? { marks.indices.reversed().first { Self.hit(marks[$0], p) } }
 
+    /// Finishes a drag. Judged by its full bounds, not its end points: a closed pen loop ends where it began.
+    func finish(_ m: Mark) {
+        let b = Self.bounds(m)
+        guard m.tool.isBox ? min(b.width, b.height) > 1 && max(b.width, b.height) > 3 : max(b.width, b.height) > 3 else { return }
+        guard m.tool == .crop else { return add(m) }
+        let r = m.rect.intersection(full)
+        guard r.width >= 1, r.height >= 1 else { return } // entirely outside the image
+        snapshot()
+        crop = r
+    }
+
     // MARK: rendering
+
+    /// The visible part of the image; effects must not leak past it onto the background.
+    var card: NSBezierPath { background != nil ? NSBezierPath(roundedRect: content, xRadius: 10, yRadius: 10) : NSBezierPath(rect: full) }
 
     /// Draws everything in image points into the current (flipped) NSGraphicsContext.
     func render() {
         if let bg = background {
             NSGradient(colors: Self.backgrounds[bg].colors)?.draw(in: content.insetBy(dx: -padding, dy: -padding), angle: -45)
-            let rounded = NSBezierPath(roundedRect: content, xRadius: 10, yRadius: 10)
             NSGraphicsContext.saveGraphicsState()
             let shadow = NSShadow()
             shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
@@ -170,10 +193,10 @@ final class EditorModel: ObservableObject {
             shadow.shadowOffset = NSSize(width: 0, height: -10)
             shadow.set()
             NSColor.white.setFill()
-            rounded.fill()
+            card.fill()
             NSGraphicsContext.restoreGraphicsState()
             NSGraphicsContext.saveGraphicsState()
-            rounded.addClip()
+            card.addClip()
             drawImage(image)
             NSGraphicsContext.restoreGraphicsState()
         } else {
@@ -182,11 +205,17 @@ final class EditorModel: ObservableObject {
         let all = marks + [live].compactMap { $0 }
         let spots = all.filter { $0.tool == .spotlight }
         if !spots.isEmpty {
-            let dim = NSBezierPath(rect: content)
-            spots.forEach { dim.append(NSBezierPath(roundedRect: $0.rect, xRadius: 8, yRadius: 8)) }
-            dim.windingRule = .evenOdd
+            NSGraphicsContext.saveGraphicsState()
+            card.addClip()
+            for s in spots { // clip out one at a time, so overlapping spotlights stay lit
+                let outside = NSBezierPath(rect: full.union(s.rect))
+                outside.append(NSBezierPath(roundedRect: s.rect, xRadius: 8, yRadius: 8))
+                outside.windingRule = .evenOdd
+                outside.addClip()
+            }
             NSColor.black.withAlphaComponent(0.55).setFill()
-            dim.fill()
+            full.fill()
+            NSGraphicsContext.restoreGraphicsState()
         }
         for m in all where m.tool != .crop && m.tool != .spotlight { draw(m) }
     }
@@ -253,6 +282,7 @@ final class EditorModel: ObservableObject {
             s.draw(at: CGPoint(x: r.midX - s.size().width / 2, y: r.midY - s.size().height / 2))
         case .pixelate, .blur:
             NSGraphicsContext.saveGraphicsState()
+            card.addClip()
             NSBezierPath(rect: m.rect).addClip()
             drawImage(m.tool == .pixelate ? pixelated : blurred)
             NSGraphicsContext.restoreGraphicsState()
@@ -266,6 +296,21 @@ final class EditorModel: ObservableObject {
         shadow.shadowColor = (color.isLight ? NSColor.black : NSColor.white).withAlphaComponent(0.6)
         shadow.shadowBlurRadius = 2
         return [.font: NSFont.systemFont(ofSize: 12 + width * 3, weight: .bold), .foregroundColor: color, .shadow: shadow]
+    }
+
+    /// Writes the edited image to `output`; false (after telling the user) if that failed.
+    @MainActor func save() -> Bool {
+        commitText()
+        do {
+            guard let img = export() else { throw GlintError("nothing to export") }
+            try Store.png(img, scale: scale).write(to: output, options: .atomic)
+        } catch {
+            Toast.show("Couldn't save: \(error.localizedDescription)", seconds: 3)
+            return false
+        }
+        dirty = false
+        if output != url { Toast.show("Saved as \(output.lastPathComponent)") }
+        return true
     }
 
     /// Full-resolution flattened image.
@@ -368,6 +413,26 @@ final class EditorModel: ObservableObject {
         m.padding = 10
         let out = m.export()!
         precondition(out.width == Int(60 * m.scale) && out.height == Int(50 * m.scale), "background adds padding")
+
+        // finish(): what a drag turns into
+        let n = EditorModel(image: img, url: URL(fileURLWithPath: "/dev/null.jpg"))!
+        func drag(_ t: Tool, _ pts: [(CGFloat, CGFloat)]) { n.finish(Mark(tool: t, color: .red, width: 4, points: pts.map { CGPoint(x: $0.0, y: $0.1) })) }
+        drag(.pen, [(5, 5), (30, 5), (30, 25), (5, 6)])
+        precondition(n.marks.count == 1 && n.dirty, "closed pen loop is kept")
+        drag(.crop, [(100, 100), (200, 200)])
+        drag(.crop, [(5, 5), (35, 5)])
+        precondition(n.crop == nil, "crop outside the image or without height is ignored")
+        drag(.crop, [(-10, -10), (20, 20)])
+        precondition(n.crop == CGRect(x: 0, y: 0, width: 20, height: 20), "crop is clamped to the image")
+        precondition(!n.savesInPlace, "a JPEG is never overwritten with PNG data")
+
+        func pixel(_ m: EditorModel, _ x: CGFloat, _ y: CGFloat) -> CGFloat {
+            NSBitmapImageRep(cgImage: m.export()!).colorAt(x: Int(x * m.scale), y: Int(y * m.scale))!.usingColorSpace(.sRGB)!.brightnessComponent
+        }
+        let s = EditorModel(image: img, url: n.url)!
+        let plain = pixel(s, 15, 15)
+        for x in [2.0, 10.0] { s.add(Mark(tool: .spotlight, color: .red, width: 4, points: [CGPoint(x: x, y: 2), CGPoint(x: x + 20, y: 28)])) }
+        precondition(abs(pixel(s, 15, 15) - plain) < 0.02 && pixel(s, 37, 15) < plain - 0.1, "overlapping spotlights stay lit")
     }
 }
 
@@ -381,11 +446,10 @@ extension NSColor {
 
 // MARK: - Canvas
 
-final class DrawView: NSView {
+final class DrawView: NSView, NSTextFieldDelegate {
     let m: EditorModel
     var field: NSTextField?
     var fieldPoint = CGPoint.zero
-    var fieldStyle: (NSColor, CGFloat) = (.red, 4)
     var fieldIsEdit = false
 
     enum Drag { case none, draw, move(CGPoint), resize(fixed: CGPoint?, endpoint: Int?) }
@@ -395,6 +459,7 @@ final class DrawView: NSView {
     init(model: EditorModel) {
         m = model
         super.init(frame: .zero)
+        model.commitText = { [weak self] in self?.commitText() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -482,7 +547,7 @@ final class DrawView: NSView {
         }
         m.selected = nil
         switch m.tool {
-        case .text: beginText(at: p, text: "", style: (m.color, m.width), edit: false)
+        case .text: beginText(at: p, text: "", edit: false)
         case .counter: m.add(Mark(tool: .counter, color: m.color, width: m.width, points: [p], number: m.nextCounter))
         default:
             m.live = Mark(tool: m.tool, color: m.color, width: m.width, points: [p, p])
@@ -524,13 +589,7 @@ final class DrawView: NSView {
         defer { drag = .none }
         guard case .draw = drag, let live = m.live else { return }
         m.live = nil
-        guard live.rect.width > 3 || live.rect.height > 3 else { return }
-        if live.tool == .crop {
-            m.snapshot()
-            m.crop = live.rect
-        } else {
-            m.add(live)
-        }
+        m.finish(live)
     }
 
     func mutate(_ f: (inout Mark) -> Void) {
@@ -565,27 +624,45 @@ final class DrawView: NSView {
         m.snapshot()
         m.marks.remove(at: i)
         m.selected = nil
-        beginText(at: mk.points[0], text: mk.text, style: (mk.color, mk.width), edit: true)
+        (m.color, m.width) = (mk.color, mk.width)
+        beginText(at: mk.points[0], text: mk.text, edit: true)
     }
 
-    func beginText(at p: CGPoint, text: String, style: (NSColor, CGFloat), edit: Bool) {
-        let font = EditorModel.textAttrs(style.0, style.1)[.font] as! NSFont
+    func beginText(at p: CGPoint, text: String, edit: Bool) {
         let f = NSTextField(string: text)
-        f.font = NSFont.systemFont(ofSize: font.pointSize * zoom, weight: .bold)
-        f.textColor = style.0
         f.isBordered = false
         f.drawsBackground = false
         f.focusRingType = .none
         f.placeholderString = "Type, then Return"
-        f.frame = CGRect(x: offset.x + p.x * zoom - 2, y: offset.y + p.y * zoom, width: 420, height: font.pointSize * zoom * 1.35)
         f.target = self
         f.action = #selector(commitText)
-        addSubview(f)
-        window?.makeFirstResponder(f)
+        f.delegate = self
         field = f
         fieldPoint = p
-        fieldStyle = style
         fieldIsEdit = edit
+        styleField()
+        addSubview(f)
+        window?.makeFirstResponder(f)
+    }
+
+    /// Keeps the text being typed in the current colour, size and zoom.
+    func styleField() {
+        guard let f = field else { return }
+        let size = (EditorModel.textAttrs(m.color, m.width)[.font] as! NSFont).pointSize * zoom
+        f.font = NSFont.systemFont(ofSize: size, weight: .bold)
+        f.textColor = m.color
+        f.frame = CGRect(x: offset.x + fieldPoint.x * zoom - 2, y: offset.y + fieldPoint.y * zoom, width: 420, height: size * 1.35)
+    }
+
+    override func layout() {
+        super.layout()
+        styleField()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+        guard sel == #selector(cancelOperation(_:)) else { return false } // esc
+        commitText()
+        return true
     }
 
     @objc func commitText() {
@@ -595,7 +672,7 @@ final class DrawView: NSView {
         f.removeFromSuperview()
         window?.makeFirstResponder(self)
         guard !text.isEmpty else { return }
-        let mark = Mark(tool: .text, color: fieldStyle.0, width: fieldStyle.1, points: [fieldPoint], text: text)
+        let mark = Mark(tool: .text, color: m.color, width: m.width, points: [fieldPoint], text: text)
         if fieldIsEdit { m.marks.append(mark) } else { m.add(mark) } // an edit already snapshotted
     }
 }
@@ -605,6 +682,7 @@ struct CanvasView: NSViewRepresentable {
     func makeNSView(context: Context) -> DrawView { DrawView(model: model) }
     func updateNSView(_ v: DrawView, context: Context) {
         v.needsDisplay = true
+        v.styleField()
         v.window?.invalidateCursorRects(for: v)
     }
 }
@@ -629,8 +707,8 @@ struct EditorView: View {
                 Button { m.undo() } label: { Image(systemName: "arrow.uturn.backward") }.keyboardShortcut("z").help("Undo")
                 Button { m.redo() } label: { Image(systemName: "arrow.uturn.forward") }.keyboardShortcut("z", modifiers: [.command, .shift]).help("Redo")
                 Button("Copy") { copy() }.keyboardShortcut("c", modifiers: [.command, .shift])
-                Button("Upload") { save(); Uploader.upload(m.url) }.keyboardShortcut("u")
-                Button("Save") { save(); close() }.keyboardShortcut("s").buttonStyle(.borderedProminent)
+                Button("Upload") { if m.save() { Uploader.upload(m.output) } }.keyboardShortcut("u")
+                Button("Save") { if m.save() { close() } }.keyboardShortcut("s").buttonStyle(.borderedProminent)
             }
             .padding(.horizontal, 10).padding(.vertical, 7)
             .background(.bar)
@@ -688,38 +766,40 @@ struct EditorView: View {
     }
 
     func copy() {
-        guard let img = m.export() else { return }
+        m.commitText()
+        guard let img = m.export() else { return Toast.show("Couldn't copy the image") }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects([NSImage(cgImage: img, size: .zero)])
+        NSPasteboard.general.writeObjects([NSImage(cgImage: img, size: NSSize(width: CGFloat(img.width) / m.scale, height: CGFloat(img.height) / m.scale))])
+        m.dirty = false
         Toast.show("Copied")
-    }
-
-    func save() {
-        guard let img = m.export() else { return }
-        try? Store.png(img, scale: m.scale).write(to: m.url)
     }
 }
 
 @MainActor
 enum Editor {
-    static var windows: [NSWindow] = []
-
     static func open(_ url: URL) {
-        guard let model = EditorModel(url: url) else { return Toast.show("Can't open image") }
+        guard let model = EditorModel(url: url) else { return Toast.show("Couldn't open the image") }
         let screen = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1200, height: 800)
         let size = CGSize(width: min(max(model.image.size.width + 40, 900), screen.width * 0.9),
                           height: min(max(model.image.size.height + 120, 480), screen.height * 0.9))
-        let w = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        w.title = url.lastPathComponent
-        w.isReleasedWhenClosed = false
+        weak var window: DocWindow?
+        let w = DocWindow(title: url.lastPathComponent, size: size, content: NSHostingView(rootView: EditorView(m: model, close: { window?.close() })))
+        window = w
         w.contentMinSize = CGSize(width: 900, height: 400)
-        w.contentView = NSHostingView(rootView: EditorView(m: model, close: { [weak w] in w?.close() }))
-        w.center()
-        windows.append(w)
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
-            MainActor.assumeIsolated { windows.removeAll { $0 === w } }
+        w.shouldClose = { confirmClose(model) }
+    }
+
+    static func confirmClose(_ m: EditorModel) -> Bool {
+        m.commitText()
+        guard m.dirty else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Save your changes to “\(m.url.lastPathComponent)”?"
+        for title in ["Save", "Cancel", "Don't Save"] { alert.addButton(withTitle: title) }
+        alert.buttons[2].hasDestructiveAction = true
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return m.save()
+        case .alertThirdButtonReturn: return true
+        default: return false
         }
-        NSApp.activate()
-        w.makeKeyAndOrderFront(nil)
     }
 }

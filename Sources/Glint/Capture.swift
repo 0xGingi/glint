@@ -24,14 +24,15 @@ enum Capture {
     }
 
     /// `rect` is in the screen's points, origin top-left.
-    static func shoot(screen: NSScreen, rect: CGRect? = nil) async throws -> CGImage {
+    static func shoot(screen: NSScreen, rect: CGRect? = nil, content c: SCShareableContent? = nil) async throws -> CGImage {
         let cfg = SCStreamConfiguration()
         let r = rect ?? CGRect(origin: .zero, size: screen.frame.size)
         if rect != nil { cfg.sourceRect = r }
         cfg.width = Int(r.width * screen.backingScaleFactor)
         cfg.height = Int(r.height * screen.backingScaleFactor)
         cfg.showsCursor = false
-        return try await SCScreenshotManager.captureImage(contentFilter: filter(screen, content()), configuration: cfg)
+        let filter = if let c { try filter(screen, c) } else { try filter(screen, await content()) }
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
     }
 
     static func shoot(windowID: CGWindowID) async throws -> (CGImage, CGFloat) {
@@ -76,11 +77,13 @@ struct Selection {
 
 @MainActor
 final class AreaPicker {
+    nonisolated static let defaultHint = "Drag to select an area · Click a window or the desktop · Esc to cancel"
     static var active: AreaPicker?
     let allowWindow: Bool // a click returns the window itself (captured on its own) rather than just its rect
     let hint: String
     var windows: [NSWindow] = []
     let targets = AreaPicker.windowList() // global CG coords, front-to-back
+    let previousApp = NSWorkspace.shared.frontmostApplication // gets its focus back afterwards
     var cont: CheckedContinuation<Selection?, Never>?
 
     init(allowWindow: Bool, hint: String) {
@@ -88,13 +91,14 @@ final class AreaPicker {
         self.hint = hint
     }
 
-    static func pick(allowWindow: Bool, hint: String = "Drag to select an area · Click a window or the desktop · Esc to cancel") async -> Selection? {
-        guard active == nil, RecordSession.current == nil else { return nil }
+    static func pick(allowWindow: Bool, hint: String = defaultHint) async -> Selection? {
+        guard active == nil, RecordSession.current?.isPicking != true else { return nil }
         let picker = AreaPicker(allowWindow: allowWindow, hint: hint)
         active = picker
         var shots: [(NSScreen, CGImage)] = []
         do {
-            for s in NSScreen.screens { shots.append((s, try await Capture.shoot(screen: s))) }
+            let content = try await Capture.content()
+            for s in NSScreen.screens { shots.append((s, try await Capture.shoot(screen: s, content: content))) }
         } catch {
             active = nil
             Toast.show("Couldn't capture the screen: \(error.localizedDescription)\nCheck System Settings → Privacy & Security → Screen & System Audio Recording", icon: "exclamationmark.triangle", seconds: 5)
@@ -109,15 +113,17 @@ final class AreaPicker {
     func present(_ shots: [(NSScreen, CGImage)]) {
         let mouse = NSEvent.mouseLocation
         for (screen, image) in shots {
-            let w = OverlayWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
-            w.setFrame(screen.frame, display: false)
-            w.level = .screenSaver
-            w.acceptsMouseMovedEvents = true
-            w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            let w = OverlayWindow(screen: screen)
             let view = PickerView(picker: self, screen: screen, image: image)
             view.mouse = CGPoint(x: mouse.x - screen.frame.minX, y: screen.frame.maxY - mouse.y)
             view.updateHover()
-            w.contentView = view
+            // The frozen screen sits in its own layer, so moving the mouse only redraws the dimming.
+            let back = NSView(frame: view.frame)
+            back.wantsLayer = true
+            back.layerContentsRedrawPolicy = .never
+            back.layer?.contents = image
+            back.addSubview(view)
+            w.contentView = back
             w.orderFrontRegardless()
             windows.append(w)
             if screen.frame.contains(mouse) {
@@ -132,6 +138,7 @@ final class AreaPicker {
         windows.forEach { $0.orderOut(nil) }
         windows = []
         AreaPicker.active = nil
+        previousApp?.activate()
         cont?.resume(returning: sel)
         cont = nil
     }
@@ -149,14 +156,9 @@ final class AreaPicker {
     }
 }
 
-final class OverlayWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
-}
-
 final class PickerView: NSView {
     unowned let picker: AreaPicker
     let screen: NSScreen
-    let image: NSImage
     let frozen: CGImage
     var start: CGPoint?
     var current = CGPoint.zero
@@ -167,7 +169,6 @@ final class PickerView: NSView {
         self.picker = picker
         self.screen = screen
         frozen = image
-        self.image = NSImage(cgImage: image, size: screen.frame.size)
         super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
     }
 
@@ -233,7 +234,6 @@ final class PickerView: NSView {
     }
 
     override func draw(_ dirty: NSRect) {
-        image.draw(in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
         let hole = dragRect ?? hover?.rect.intersection(bounds)
         SelectionStyle.dim(bounds, hole: hole, alpha: 0.3)
         if let hole {
@@ -248,15 +248,9 @@ final class PickerView: NSView {
 
 enum Border {
     @MainActor static func show(screen: NSScreen, rect: CGRect) -> NSWindow {
-        let f = screen.frame
-        let r = CGRect(x: f.minX + rect.minX, y: f.maxY - rect.maxY, width: rect.width, height: rect.height).insetBy(dx: -3, dy: -3)
-        let w = NSWindow(contentRect: r, styleMask: .borderless, backing: .buffered, defer: false)
-        w.isOpaque = false
-        w.backgroundColor = .clear
+        let w = NSPanel.floating(screen.windowFrame(rect).insetBy(dx: -3, dy: -3), level: .statusBar)
         w.ignoresMouseEvents = true
         w.hasShadow = false
-        w.level = .statusBar
-        w.collectionBehavior = [.canJoinAllSpaces, .stationary]
         let v = NSView()
         v.wantsLayer = true
         v.layer?.borderColor = NSColor.systemRed.cgColor
@@ -274,6 +268,7 @@ final class ScrollCapture: ObservableObject {
     let screen: NSScreen
     let rect: CGRect
     let onDone: () -> Void
+    let onCancel: () -> Void
     var scale: CGFloat { screen.backingScaleFactor }
     var stitch = Stitch()
     var running = true
@@ -282,15 +277,13 @@ final class ScrollCapture: ObservableObject {
     var border: NSWindow?
     var hud: NSPanel?
 
-    init(screen: NSScreen, rect: CGRect, onDone: @escaping () -> Void) {
+    init(screen: NSScreen, rect: CGRect, onDone: @escaping () -> Void, onCancel: @escaping () -> Void) {
         self.screen = screen
         self.rect = rect
         self.onDone = onDone
+        self.onCancel = onCancel
         border = Border.show(screen: screen, rect: rect)
-        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.level = .statusBar
+        let panel = NSPanel.floating(level: .statusBar)
         let host = NSHostingView(rootView: ScrollHUD(capture: self))
         panel.contentView = host
         panel.setContentSize(host.fittingSize)
@@ -304,6 +297,8 @@ final class ScrollCapture: ObservableObject {
     func loop() async {
         var still = 0
         while running {
+            // Taking the mouse out of the area (say, to click Done) pauses, rather than fighting over the pointer.
+            if auto, let p = CGEvent(source: nil)?.location, !cgRect.contains(p) { auto = false }
             if auto {
                 scrollOnce()
                 try? await Task.sleep(for: .milliseconds(350)) // let the page settle
@@ -324,24 +319,22 @@ final class ScrollCapture: ObservableObject {
         if !auto, !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) {
             return Toast.show("Allow Glint in System Settings → Privacy & Security → Accessibility, then try again", seconds: 3.5)
         }
+        if !auto { CGWarpMouseCursorPosition(CGPoint(x: cgRect.midX, y: cgRect.midY)) }
         auto.toggle()
     }
 
-    /// Moves the pointer into the region and posts a scroll-wheel event there.
+    var cgRect: CGRect { rect.offsetBy(dx: screen.cgOrigin.x, dy: screen.cgOrigin.y) }
+
     func scrollOnce() {
-        let primaryHeight = NSScreen.screens[0].frame.height
-        let p = CGPoint(x: screen.frame.minX + rect.midX, y: primaryHeight - screen.frame.maxY + rect.midY)
-        CGWarpMouseCursorPosition(p)
         let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -Int32(rect.height * 0.4), wheel2: 0, wheel3: 0)
-        e?.location = p
+        e?.location = CGPoint(x: cgRect.midX, y: cgRect.midY)
         e?.post(tap: .cghidEventTap)
     }
 
-    func finish() -> CGImage? {
+    func close() {
         running = false
         border?.orderOut(nil)
         hud?.orderOut(nil)
-        return stitch.compose()
     }
 }
 
@@ -349,6 +342,7 @@ struct ScrollHUD: View {
     @ObservedObject var capture: ScrollCapture
     var body: some View {
         HStack(spacing: 10) {
+            Glass.icon("xmark", "Cancel") { capture.onCancel() }
             Image(systemName: "arrow.up.and.down.text.horizontal")
                 .foregroundStyle(.white.opacity(0.7))
                 .symbolEffect(.pulse, isActive: capture.auto)
@@ -359,8 +353,7 @@ struct ScrollHUD: View {
             .frame(width: 130, alignment: .leading)
             Glass.separator
             Glass.icon(capture.auto ? "pause.fill" : "play.fill", capture.auto ? "Pause auto-scroll" : "Auto-scroll") { capture.toggleAuto() }
-            Glass.pill("Done", symbol: "checkmark", trailing: "↩", action: capture.onDone)
-                .keyboardShortcut(.defaultAction)
+            Glass.pill("Done", symbol: "checkmark", trailing: Action.scrolling.shortcut?.display, action: capture.onDone)
         }
         .glass()
     }
@@ -380,15 +373,30 @@ struct Stitch {
     mutating func add(_ img: CGImage) -> Bool {
         let rows = Stitch.rowHashes(img)
         guard !strips.isEmpty else { strips = [img]; last = rows; return true }
+        if rows == last { return false }
         guard let (fresh, k) = Stitch.step(last, rows, ahead: &ahead) else { return false } // scrolled too fast; wait for a match
-        let moved = rows != last
         last = rows
-        if !fresh.isEmpty, let strip = img.cropping(to: CGRect(x: 0, y: fresh.lowerBound, width: img.width, height: fresh.count)) {
+        if !fresh.isEmpty, let strip = Stitch.copy(img, CGRect(x: 0, y: fresh.lowerBound, width: img.width, height: fresh.count)) {
             strips.append(strip)
             footerRows = k
-            footer = k > 0 ? img.cropping(to: CGRect(x: 0, y: img.height - k, width: img.width, height: k)) : nil
+            footer = k > 0 ? Stitch.copy(img, CGRect(x: 0, y: img.height - k, width: img.width, height: k)) : nil
         }
-        return moved
+        return true
+    }
+
+    /// cropping(to:) alone keeps the whole frame in memory, which adds up to gigabytes over a long page.
+    static func copy(_ img: CGImage, _ r: CGRect) -> CGImage? {
+        guard let crop = img.cropping(to: r), let ctx = context(crop, height: crop.height) else { return nil }
+        ctx.draw(crop, in: CGRect(origin: .zero, size: r.size))
+        return ctx.makeImage()
+    }
+
+    /// Bitmap as wide as `img` in its colour space, or sRGB if that one can't be drawn into.
+    static func context(_ img: CGImage, height: Int) -> CGContext? {
+        [img.colorSpace, CGColorSpace(name: CGColorSpace.sRGB)].lazy.compactMap { $0 }.compactMap {
+            CGContext(data: nil, width: img.width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: $0,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)
+        }.first
     }
 
     /// Which rows of the new frame are new content, and how tall the fixed footer is. nil = frames don't match.
@@ -417,11 +425,7 @@ struct Stitch {
         }
         let parts = [first] + strips.dropFirst() + [footer].compactMap { $0 }
         let w = first.width, total = parts.reduce(0) { $0 + $1.height }
-        let ctx = [first.colorSpace, CGColorSpace(name: CGColorSpace.sRGB)].lazy.compactMap { $0 }.compactMap {
-            CGContext(data: nil, width: w, height: total, bitsPerComponent: 8, bytesPerRow: 0, space: $0,
-                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue)
-        }.first
-        guard let ctx else { return nil }
+        guard let ctx = Stitch.context(first, height: total) else { return nil }
         var y = total
         for s in parts {
             y -= s.height

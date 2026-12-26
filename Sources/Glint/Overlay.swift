@@ -1,8 +1,6 @@
 import AppKit
-import AVKit
-import ScreenCaptureKit
+import AVFoundation
 import SwiftUI
-import UniformTypeIdentifiers
 
 // MARK: - Quick Access overlay (bottom-left thumbnails)
 
@@ -12,14 +10,9 @@ enum QuickOverlay {
     static let size = CGSize(width: 260, height: 170)
 
     static func show(_ url: URL) {
-        let panel = NSPanel(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let panel = NSPanel.floating(CGRect(origin: .zero, size: size), level: .floating)
         panel.contentView = NSHostingView(rootView: QuickView(url: url, close: { [weak panel] in if let panel { close(panel) } }))
-        if let s = visibleFrame { panel.setFrameOrigin(NSPoint(x: s.minX - 24, y: s.minY + 16)) } // slides in from here
+        if let s = NSScreen.underMouse?.visibleFrame { panel.setFrameOrigin(NSPoint(x: s.minX - 24, y: s.minY + 16)) } // slides in from here
         panel.alphaValue = 0
         panels.append(panel)
         panel.orderFrontRegardless()
@@ -32,14 +25,12 @@ enum QuickOverlay {
         layout()
     }
 
-    /// The screen you just captured on (where the mouse is), not whichever has key focus.
-    static var visibleFrame: CGRect? {
-        (NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)?.visibleFrame
-    }
-
     // Note: window.animator().setFrameOrigin is a silent no-op; setFrame(_:display:) is what animates.
     static func layout() {
-        guard let s = visibleFrame else { return }
+        // The screen you just captured on (where the mouse is), not whichever has key focus.
+        guard let s = NSScreen.underMouse?.visibleFrame else { return }
+        let fits = max(1, Int((s.height - 16) / (size.height + 14)))
+        while panels.count > fits { panels.removeFirst().orderOut(nil) } // the oldest would be off the top of the screen
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.18
             for (i, p) in panels.reversed().enumerated() {
@@ -55,7 +46,6 @@ struct QuickView: View {
     let url: URL
     let close: () -> Void
     @State private var hover = false
-    @State private var thumb: NSImage?
 
     var isVideo: Bool { ["mp4", "mov"].contains(url.pathExtension.lowercased()) }
 
@@ -69,9 +59,7 @@ struct QuickView: View {
 
     var body: some View {
         ZStack {
-            Group {
-                if let thumb { Image(nsImage: thumb).resizable().aspectRatio(contentMode: .fill) } else { Color.black }
-            }
+            ZStack { Color.black; Thumbnail(url: url) }
             .frame(width: QuickOverlay.size.width, height: QuickOverlay.size.height)
             .clipped()
 
@@ -137,7 +125,6 @@ struct QuickView: View {
             Button("Delete", role: .destructive) { try? FileManager.default.trashItem(at: url, resultingItemURL: nil); close() }
             Button("Close", action: close)
         }
-        .task { thumb = await Self.thumbnail(url, video: isVideo) }
     }
 
     func pill(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
@@ -168,9 +155,13 @@ struct QuickView: View {
         panel.nameFieldStringValue = url.lastPathComponent
         NSApp.activate()
         guard panel.runModal() == .OK, let dest = panel.url else { return }
-        try? FileManager.default.removeItem(at: dest)
-        try? FileManager.default.copyItem(at: url, to: dest)
-        close()
+        do {
+            // Atomic, so saving over the capture itself (or running out of space) can't lose it.
+            try Data(contentsOf: url, options: .mappedIfSafe).write(to: dest, options: .atomic)
+            close()
+        } catch {
+            Toast.show("Saving failed: \(error.localizedDescription)", seconds: 3)
+        }
     }
 
     func makeGIF() {
@@ -180,14 +171,29 @@ struct QuickView: View {
             do { QuickOverlay.show(try await GIF.make(from: url)) } catch { Toast.show("GIF failed: \(error.localizedDescription)") }
         }
     }
+}
 
-    static func thumbnail(_ url: URL, video: Bool) async -> NSImage? {
-        guard video else { return NSImage(contentsOf: url) }
+/// Downsampled preview of an image or video, loaded off the main thread. Empty until then, or if the file is gone.
+struct Thumbnail: View {
+    let url: URL
+    @State private var image: CGImage?
+
+    var body: some View {
+        ZStack { if let image { Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fill) } }
+            .task { image = await Self.load(url) }
+    }
+
+    nonisolated static func load(_ url: URL) async -> CGImage? {
+        if let src = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(src) > 0 {
+            return CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 800,
+            ] as CFDictionary)
+        }
         let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 600, height: 600)
-        guard let cg = try? await gen.image(at: .zero).image else { return nil }
-        return NSImage(cgImage: cg, size: .zero)
+        gen.maximumSize = CGSize(width: 800, height: 800)
+        return try? await gen.image(at: .zero).image
     }
 }
 
@@ -198,19 +204,15 @@ enum Pin {
     static var panels: [NSPanel] = []
 
     static func show(_ url: URL) {
-        guard let image = NSImage(contentsOf: url) else { return }
+        guard let image = NSImage(contentsOf: url) else { return Toast.show("Couldn't open the image") }
         var size = image.size
-        if let s = NSScreen.main?.visibleFrame {
+        if let s = NSScreen.underMouse?.visibleFrame {
             let k = min(1, s.width * 0.6 / size.width, s.height * 0.6 / size.height)
             size = CGSize(width: size.width * k, height: size.height * k)
         }
-        let p = NSPanel(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
-        p.level = .floating
-        p.hasShadow = true
-        p.isOpaque = false
-        p.backgroundColor = .clear
+        let p = NSPanel.floating(CGRect(origin: .zero, size: size), level: .floating)
+        p.styleMask.insert(.resizable)
         p.contentAspectRatio = size
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.contentView = NSHostingView(rootView: PinView(image: image, url: url, close: { [weak p] in
             p?.orderOut(nil)
             panels.removeAll { $0 === p }
@@ -253,4 +255,3 @@ struct PinView: View {
             }
     }
 }
-

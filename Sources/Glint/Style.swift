@@ -117,3 +117,73 @@ struct GlassPress: ButtonStyle {
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
     }
 }
+
+// MARK: - Windows
+
+extension NSScreen {
+    static var underMouse: NSScreen? { screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? main }
+
+    /// This screen's top-left corner in global CG coordinates (origin top-left of the primary display).
+    var cgOrigin: CGPoint { CGPoint(x: frame.minX, y: NSScreen.screens[0].frame.height - frame.maxY) }
+
+    /// Screen-local rect (points, origin top-left) → AppKit window frame.
+    func windowFrame(_ r: CGRect) -> CGRect { CGRect(x: frame.minX + r.minX, y: frame.maxY - r.maxY, width: r.width, height: r.height) }
+}
+
+extension NSWindow.Level {
+    static let aboveOverlay = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+}
+
+extension NSPanel {
+    /// Transparent, borderless, on every Space (including fullscreen apps), and never takes focus.
+    static func floating(_ rect: CGRect = .zero, level: NSWindow.Level) -> NSPanel {
+        let p = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = level
+        p.hidesOnDeactivate = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        return p
+    }
+}
+
+/// Fullscreen borderless window for picking an area.
+final class OverlayWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+
+    convenience init(screen: NSScreen) {
+        self.init(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        setFrame(screen.frame, display: false)
+        level = .screenSaver
+        acceptsMouseMovedEvents = true
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+    }
+}
+
+/// Editor and trim windows: kept alive while open, released once closed.
+final class DocWindow: NSWindow, NSWindowDelegate {
+    static var open: [DocWindow] = []
+    var shouldClose: () -> Bool = { true }
+    var onClose: () -> Void = {}
+
+    convenience init(title: String, size: CGSize, content: NSView) {
+        self.init(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+        self.title = title
+        isReleasedWhenClosed = false
+        contentView = content
+        setContentSize(size)
+        delegate = self
+        center()
+        DocWindow.open.append(self)
+        NSApp.activate()
+        makeKeyAndOrderFront(nil)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool { shouldClose() }
+
+    func windowWillClose(_ n: Notification) {
+        onClose()
+        DispatchQueue.main.async { DocWindow.open.removeAll { $0 === self } }
+    }
+}

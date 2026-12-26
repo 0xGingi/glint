@@ -23,12 +23,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         Prefs.registerDefaults()
-        try? FileManager.default.createDirectory(at: Prefs.folder, withIntermediateDirectories: true)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         setIcon("camera.aperture")
         menu.delegate = self
         statusItem.menu = menu
+        NSApp.mainMenu = Self.mainMenu()
         HotKeys.install { [unowned self] in run($0) }
+    }
+
+    /// Never visible (we're a menu bar app), but without it ⌘V, ⌘A, ⌘W… do nothing in our windows.
+    static func mainMenu() -> NSMenu {
+        let main = NSMenu()
+        for (title, items) in [
+            ("Glint", []),
+            ("Edit", [("Undo", "undo:", "z"), ("Redo", "redo:", "Z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
+                      ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")]),
+            ("Window", [("Close", "performClose:", "w"), ("Minimize", "performMiniaturize:", "m")]),
+        ] as [(String, [(String, String, String)])] {
+            let sub = NSMenu(title: title)
+            for (name, action, key) in items { sub.addItem(withTitle: name, action: Selector(action), keyEquivalent: key) }
+            main.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
+        }
+        return main
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let s = RecordSession.current, s.isRecording || s.phase == .finishing {
+            s.stop()
+            Toast.show("Saving your recording first. Quit again when it's done", seconds: 3)
+            return .terminateCancel
+        }
+        return DocWindow.open.allSatisfy { $0.shouldClose() } ? .terminateNow : .terminateCancel
     }
 
     func setIcon(_ symbol: String) {
@@ -41,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .area: area()
         case .previous: previous()
         case .fullscreen: fullscreen()
-        case .window: window()
+        case .window: area(hint: "Click a window to capture it · Esc to cancel")
         case .scrolling: scrolling()
         case .ocr: ocr()
         case .record: record(gif: false)
@@ -110,35 +135,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: actions
 
-    func area() {
+    func area(hint: String = AreaPicker.defaultHint) {
         Task {
-            guard let sel = await AreaPicker.pick(allowWindow: true) else { return }
+            guard let sel = await AreaPicker.pick(allowWindow: true, hint: hint) else { return }
             if let wid = sel.windowID { return await shootWindow(wid) }
             lastArea = (sel.screen, sel.rect)
-            if let img = sel.crop() { finish(img, scale: sel.scale) }
+            await guarded { if let img = sel.crop() { try finish(img, scale: sel.scale) } }
         }
     }
 
     func previous() {
         guard let (screen, rect) = lastArea else { return area() }
-        Task { await guarded { finish(try await Capture.shoot(screen: screen, rect: rect), scale: screen.backingScaleFactor) } }
+        Task { await guarded { try finish(await Capture.shoot(screen: screen, rect: rect), scale: screen.backingScaleFactor) } }
     }
 
     func fullscreen() {
-        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main!
-        Task { await guarded { finish(try await Capture.shoot(screen: screen), scale: screen.backingScaleFactor) } }
+        guard let screen = NSScreen.underMouse else { return }
+        Task { await guarded { try finish(await Capture.shoot(screen: screen), scale: screen.backingScaleFactor) } }
     }
 
     @objc func selfTimer() {
         Toast.show("Capturing in 5 seconds…")
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.fullscreen() }
-    }
-
-    func window() {
-        Task {
-            guard let sel = await AreaPicker.pick(allowWindow: true, hint: "Click a window to capture it · Esc to cancel"), let wid = sel.windowID else { return }
-            await shootWindow(wid)
-        }
     }
 
     func shootWindow(_ id: CGWindowID) async {
@@ -157,10 +175,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func ocr() {
         Task {
             guard let sel = await AreaPicker.pick(allowWindow: false, hint: "Select text to copy · Click a window to read all of it · Esc to cancel"), let img = sel.crop() else { return }
-            let text = (try? await OCR.text(img)) ?? ""
-            if text.isEmpty { return Toast.show("No text found") }
-            Clip.copy(text: text)
-            Toast.show("Copied \(text.count) characters")
+            await guarded {
+                let text = try await OCR.text(img)
+                if text.isEmpty { return Toast.show("No text found") }
+                Clip.copy(text: text)
+                Toast.show("Copied \(text.count) characters")
+            }
         }
     }
 
@@ -170,6 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch s.phase {
             case .recording, .paused: s.stop()
             case .adjusting: s.gif = gif; s.start()
+            case .finishing: Toast.show("Still saving the last recording…")
             default: break
             }
             return
@@ -202,12 +223,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func scrolling() {
         if let s = scroller {
             scroller = nil
-            if let img = s.finish() { finish(img, scale: s.scale) }
+            s.close()
+            Task {
+                await guarded {
+                    guard let img = s.stitch.compose() else { throw GlintError("nothing to stitch") }
+                    try finish(img, scale: s.scale)
+                }
+            }
             return
         }
         Task {
             guard let sel = await AreaPicker.pick(allowWindow: false, hint: "Select the area to scroll · Esc to cancel") else { return }
-            scroller = ScrollCapture(screen: sel.screen, rect: sel.rect, onDone: { self.scrolling() })
+            scroller = ScrollCapture(screen: sel.screen, rect: sel.rect, onDone: { self.scrolling() },
+                                     onCancel: { self.scroller?.close(); self.scroller = nil })
         }
     }
 
@@ -222,7 +250,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if panel.runModal() == .OK, let url = panel.url { Editor.open(url) }
     }
 
-    @objc func openFolder() { NSWorkspace.shared.open(Prefs.folder) }
+    @objc func openFolder() {
+        try? FileManager.default.createDirectory(at: Prefs.folder, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(Prefs.folder)
+    }
     @objc func toggleDesktop() { Desktop.iconsHidden.toggle() }
     @objc func quit() { NSApp.terminate(nil) }
     @objc func settings() { show("settings", "Glint Settings", SettingsView(), resizable: false) }
@@ -232,7 +263,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if windows[key] == nil {
             let w = NSWindow(contentRect: .zero, styleMask: resizable ? [.titled, .closable, .resizable] : [.titled, .closable], backing: .buffered, defer: false)
             w.title = title
-            w.contentView = NSHostingView(rootView: view)
+            let host = NSHostingView(rootView: view)
+            w.contentView = host
+            w.setContentSize(host.fittingSize) // before centring, or it centres a zero-size window
             w.isReleasedWhenClosed = false
             w.center()
             windows[key] = w
@@ -243,9 +276,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: after capture
 
-    func finish(_ image: CGImage, scale: CGFloat) {
+    func finish(_ image: CGImage, scale: CGFloat) throws {
         let url = Store.newURL("png")
-        try? Store.png(image, scale: scale).write(to: url)
+        try Store.png(image, scale: scale).write(to: url)
         afterCapture(url)
     }
 
@@ -258,7 +291,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func guarded(_ work: () async throws -> Void) async {
         do { try await work() } catch {
-            Toast.show("Capture failed: \(error.localizedDescription)\nCheck Screen Recording permission in System Settings.", seconds: 3)
+            let hint = CGPreflightScreenCaptureAccess() ? "" : "\nAllow Glint in System Settings → Privacy & Security → Screen & System Audio Recording"
+            Toast.show("Capture failed: \(error.localizedDescription)\(hint)", seconds: 4)
         }
     }
 }
@@ -268,7 +302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 enum Prefs {
     static var d: UserDefaults { .standard }
     static var folder: URL { URL(fileURLWithPath: d.string(forKey: "folder")!) }
-    static var server: String { d.string(forKey: "server") ?? "" }
+    static var server: String { (d.string(forKey: "server") ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
 
     static func registerDefaults() {
         d.register(defaults: [
@@ -408,7 +442,7 @@ struct CloudSettings: View {
             }
         }
         .formStyle(.grouped)
-        .onChange(of: token) { _, new in Keychain.token = new }
+        .onChange(of: token) { _, new in Keychain.token = new.trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 }
 
@@ -437,7 +471,10 @@ enum Store {
     static let shutter = NSSound(contentsOfFile: "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system/Screen Capture.aif", byReference: true)
 
     static func newURL(_ ext: String) -> URL {
+        // The folder may have been moved or deleted since launch.
+        try? FileManager.default.createDirectory(at: Prefs.folder, withIntermediateDirectories: true)
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         let stem = "Glint \(f.string(from: Date()))"
         var url = Prefs.folder.appendingPathComponent("\(stem).\(ext)")
@@ -499,13 +536,8 @@ enum Toast {
     @MainActor static func show(_ text: String, icon: String? = nil, seconds: Double = 1.6) {
         current?.orderOut(nil)
         let symbol = icon ?? (text.contains("fail") || text.contains("Couldn't") || text.contains("Allow") ? "exclamationmark.triangle.fill" : nil)
-        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.level = .statusBar
+        let panel = NSPanel.floating(level: .aboveOverlay)
         panel.ignoresMouseEvents = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         let host = NSHostingView(rootView: HStack(alignment: .firstTextBaseline, spacing: 10) {
             if let symbol { Image(systemName: symbol).foregroundStyle(symbol.hasPrefix("exclamation") ? .yellow : .white) }
             Text(text).multilineTextAlignment(.leading).frame(maxWidth: 420, alignment: .leading).fixedSize(horizontal: false, vertical: true)
@@ -516,7 +548,7 @@ enum Toast {
         .glass(cornerRadius: 12))
         panel.contentView = host
         panel.setContentSize(host.fittingSize)
-        if let s = QuickOverlay.visibleFrame {
+        if let s = NSScreen.underMouse?.visibleFrame {
             panel.setFrameOrigin(NSPoint(x: s.midX - host.fittingSize.width / 2, y: s.maxY - host.fittingSize.height - 24))
         }
         panel.alphaValue = 0
@@ -531,4 +563,3 @@ enum Toast {
         }
     }
 }
-
