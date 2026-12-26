@@ -66,7 +66,8 @@ fn handle(c: &Cfg, mut req: Request) {
         (Method::Get | Method::Head, "/") => text(200, "glint ok\n"),
         (Method::Put, "/api/upload") => upload(c, &mut req, query),
         (Method::Delete, p) if p.starts_with("/api/files/") => delete(c, &req, &p["/api/files/".len()..]),
-        (Method::Get | Method::Head, p) => get(c, &req, &p[1..]),
+        // The request line is untrusted: the path may be empty or not start with "/".
+        (Method::Get | Method::Head, p) => get(c, &req, p.strip_prefix('/').unwrap_or("")),
         _ => text(405, "method not allowed\n"),
     };
     let _ = req.respond(res);

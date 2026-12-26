@@ -50,6 +50,11 @@ try:
     assert req(f"/api/files/{fid}", "DELETE", **auth)[0] == 204
     assert req(f"/{fid}.png")[0] == 404
     assert req(f"/api/files/{fid}", "DELETE", **auth)[0] == 404
+    for path in (b"?x", b"\xc3\xa9", b"*"):  # malformed request lines must not take a worker (or the server) down
+        with socket.create_connection(("127.0.0.1", port), 2) as s:
+            s.sendall(b"GET " + path + b" HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+            s.recv(100)
+    assert req("/")[0] == 200
     print("server ok")
 finally:
     proc.kill()
