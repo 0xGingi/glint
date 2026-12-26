@@ -15,7 +15,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key><string>app.glint.Glint</string>
   <key>CFBundleExecutable</key><string>Glint</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${VERSION:-0.2.0}</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION:-0.4.0}</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
